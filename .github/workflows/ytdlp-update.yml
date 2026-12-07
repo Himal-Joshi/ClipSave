@@ -10,9 +10,6 @@ permissions:
   contents: write
   pull-requests: write
 
-env:
-  GIT_DEFAULT_HASH: sha256
-
 jobs:
   bump-ytdlp:
     runs-on: ubuntu-latest

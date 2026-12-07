@@ -19,6 +19,7 @@ services:
 
   redis:
     image: redis:7.4-alpine
+    user: "999:999"
     command:
       - redis-server
       - /usr/local/etc/redis/redis.conf

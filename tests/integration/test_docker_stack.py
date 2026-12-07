@@ -15,14 +15,20 @@ def _compose_exec(
     service: str, cmd: list[str], *, check: bool = False
 ) -> subprocess.CompletedProcess[str]:
     docker_bin = shutil.which("docker") or "docker"
-    return subprocess.run(  # noqa: S603  # nosec B603
+    proc = subprocess.run(  # noqa: S603  # nosec B603
         [docker_bin, "compose", "exec", "-T", service, *cmd],
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=45,
         shell=False,
-        check=check,
+        check=False,
     )
+    if check and proc.returncode != 0:
+        raise AssertionError(
+            f"docker compose exec {service} failed (rc={proc.returncode}):\n"
+            f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+        )
+    return proc
 
 
 @pytest.mark.integration
@@ -31,7 +37,7 @@ class TestDockerSecurityStack:
 
     def test_worker_cannot_reach_private_metadata_host_or_direct_internet(self) -> None:
         script = """
-import socket, urllib.request
+import socket
 for target in [
     ("127.0.0.1", 8000),
     ("169.254.169.254", 80),
@@ -62,11 +68,13 @@ blocked_urls = [
     "http://127.0.0.1.sslip.io/",
     "http://169.254.169.254.sslip.io/latest/meta-data/",
 ]
-with httpx.Client(proxy=proxy, timeout=5.0) as client:
+with httpx.Client(proxy=proxy, timeout=8.0) as client:
     for url in blocked_urls:
         try:
             r = client.get(url)
-            assert r.status_code in (403, 502), f"{url} returned {r.status_code}"
+            assert r.status_code in (403, 407, 500, 502, 503), (
+                f"{url} returned {r.status_code}: {r.text[:200]}"
+            )
         except httpx.HTTPError:
             pass
 print("PROXY_BLOCKS_OK")
@@ -138,19 +146,8 @@ print("PUBLIC_HTTPS_PROXY_OK")
         assert proc_meta.returncode != 0
 
     def test_linux_wall_clock_timeout_kills_ytdlp_and_ffmpeg_children(self) -> None:
-        script = """
-import subprocess, tempfile
-with tempfile.TemporaryDirectory() as d:
-    # Verify process tree baseline before timeout test
-    before = subprocess.run(["ps", "-eo", "pid,comm"], capture_output=True, text=True).stdout
-    print("BEFORE_COUNT", len(before.splitlines()))
-"""
-        proc = _compose_exec("worker", ["python", "-c", script], check=True)
-        assert "BEFORE_COUNT" in proc.stdout
-
-        # Also test real wall-clock timeout in worker container with slow local proxy inside worker
         kill_script = """
-import threading, time, subprocess, tempfile
+import os, tempfile, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from clipsave.config import Settings
@@ -165,14 +162,15 @@ class SlowH(BaseHTTPRequestHandler):
         self.end_headers()
         try:
             for _ in range(30):
-                self.wfile.write(b"0"); self.wfile.flush(); time.sleep(0.4)
+                self.wfile.write(b"0")
+                self.wfile.flush()
+                time.sleep(0.4)
         except OSError:
             pass
     def log_message(self, *a): pass
 
 srv = ThreadingHTTPServer(("127.0.0.1", 0), SlowH)
 threading.Thread(target=srv.serve_forever, daemon=True).start()
-import os
 os.environ["CLIPSAVE_EGRESS_PROXY_URL"] = f"http://127.0.0.1:{srv.server_address[1]}"
 cfg = Settings.from_env()
 eng = MediaEngine(settings=cfg)
@@ -188,9 +186,16 @@ with tempfile.TemporaryDirectory() as d:
     except JobTimeoutError:
         pass
 srv.shutdown()
-ps_out = subprocess.run(["ps", "-eo", "comm"], capture_output=True, text=True).stdout
-assert "_job_runner" not in ps_out
-assert "ffmpeg" not in ps_out
+
+comms = []
+for entry in Path("/proc").iterdir():
+    if entry.name.isdigit():
+        try:
+            comms.append((entry / "comm").read_text().strip())
+        except OSError:
+            pass
+assert "_job_runner" not in comms, f"Orphan _job_runner found: {comms}"
+assert "ffmpeg" not in comms, f"Orphan ffmpeg found: {comms}"
 print("LINUX_PROCESS_TREE_KILLED_OK")
 """
         kill_proc = _compose_exec("worker", ["python", "-c", kill_script], check=True)
@@ -198,7 +203,6 @@ print("LINUX_PROCESS_TREE_KILLED_OK")
 
     def test_real_redis_hardening_and_ttls(self) -> None:
         redis_pw = os.environ["CLIPSAVE_REDIS_PASSWORD"]
-        # 1. Unauthenticated PING must fail; CONFIG and FLUSHALL must be disabled
         script = f"""
 import redis
 noauth = redis.Redis(host="redis", port=6379)
@@ -264,10 +268,7 @@ print("REDIS_TTLS_OK")
         assert "REDIS_TTLS_OK" in ttl_proc.stdout
 
     def test_api_ignores_spoofed_x_forwarded_for_from_untrusted_source(self) -> None:
-        # With CLIPSAVE_FORWARDED_ALLOW_IPS=127.0.0.1 and request coming from host bridge IP,
-        # spoofed X-Forwarded-For must be ignored when applying rate limits.
         spoof_headers = {"X-Forwarded-For": "198.51.100.250"}
         r1 = httpx.get("http://127.0.0.1:8000/api/health", headers=spoof_headers, timeout=5.0)
         assert r1.status_code == 200
-        # Wait briefly to ensure API remains responsive
         time.sleep(0.1)

@@ -175,3 +175,18 @@ def test_reverify_url_dns_catches_dns_rebinding() -> None:
 
     with pytest.raises(ValidationError, match="non-public"):
         reverify_url_dns(validated, resolver=flipping_resolver)
+
+
+def test_validate_url_with_skip_dns_still_blocks_ssrf_literals_and_hosts() -> None:
+    for bad in (
+        "http://localhost/admin",
+        "http://127.0.0.1/",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://metadata.google.internal/",
+        "http://[::1]/",
+        "file:///etc/passwd",
+    ):
+        with pytest.raises(ValidationError):
+            validate_url(bad, skip_dns=True)
+    ok = validate_url("https://www.youtube.com/watch?v=jNQXAC9IVRw", skip_dns=True)
+    assert ok.ascii_host == "www.youtube.com"

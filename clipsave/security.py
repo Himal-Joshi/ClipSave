@@ -259,6 +259,7 @@ def validate_url(
     *,
     max_length: int = 2048,
     resolver: ResolverFn | None = None,
+    skip_dns: bool = False,
 ) -> ValidatedURL:
     """Validate an untrusted URL against scheme, length, credential, Unicode, and SSRF rules."""
     if not isinstance(raw_url, str):
@@ -290,7 +291,9 @@ def validate_url(
         raise ValidationError("URL contains an invalid port.") from exc
     effective_port = port if port is not None else (443 if scheme == "https" else 80)
 
-    resolved_ips = _resolve_and_verify_ips(ascii_host, effective_port, resolver)
+    resolved_ips = (
+        () if skip_dns else _resolve_and_verify_ips(ascii_host, effective_port, resolver)
+    )
     return ValidatedURL(
         url=url,
         scheme=scheme,

@@ -350,14 +350,22 @@ class MediaEngine:
             opts["ffmpeg_location"] = self.settings.ffmpeg_path
         return opts
 
+    def _should_skip_local_dns(self) -> bool:
+        # On internal-only Docker worker networks with no external DNS, delegate external
+        # hostname DNS resolution + IP SSRF checks to the egress proxy (Smokescreen).
+        return bool(self.settings.egress_proxy_url) and self._resolver is None
+
     def _validate_and_reverify(self, url: str) -> str:
+        skip_dns = self._should_skip_local_dns()
         validated = validate_url(
             url,
             max_length=self.settings.max_url_length,
             resolver=self._resolver,
+            skip_dns=skip_dns,
         )
-        reverified = reverify_url_dns(validated, resolver=self._resolver)
-        return reverified.url
+        if not skip_dns:
+            reverify_url_dns(validated, resolver=self._resolver)
+        return validated.url
 
     def fetch_info(self, url: str) -> MediaInfo:
         """Fetch platform, metadata, and available formats without downloading media."""
@@ -439,12 +447,15 @@ class MediaEngine:
 
                 opts["progress_hooks"] = [_hook]
 
+            skip_dns = self._should_skip_local_dns()
             validated = validate_url(
                 safe_url,
                 max_length=self.settings.max_url_length,
                 resolver=self._resolver,
+                skip_dns=skip_dns,
             )
-            reverify_url_dns(validated, resolver=self._resolver)
+            if not skip_dns:
+                reverify_url_dns(validated, resolver=self._resolver)
 
             try:
                 with self._ydl_factory(opts) as ydl:

@@ -1,0 +1,137 @@
+services:
+  egress-proxy:
+    build:
+      context: ./docker/smokescreen
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - public-net
+      - proxy-net
+    healthcheck:
+      test: ["CMD", "nc", "-z", "127.0.0.1", "4750"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    command:
+      - redis-server
+      - /usr/local/etc/redis/redis.conf
+      - --requirepass
+      - ${CLIPSAVE_REDIS_PASSWORD:?Set CLIPSAVE_REDIS_PASSWORD}
+    volumes:
+      - ./docker/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    tmpfs:
+      - /data:uid=999,gid=999,mode=0700
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - backend-net
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=\"$$CLIPSAVE_REDIS_PASSWORD\" redis-cli ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+    environment:
+      - CLIPSAVE_REDIS_PASSWORD=${CLIPSAVE_REDIS_PASSWORD:?Set CLIPSAVE_REDIS_PASSWORD}
+    restart: unless-stopped
+
+  api:
+    build:
+      context: .
+    depends_on:
+      redis:
+        condition: service_healthy
+      egress-proxy:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:8000:8000"
+    environment:
+      CLIPSAVE_ENV: ${CLIPSAVE_ENV:-production}
+      CLIPSAVE_SERVER_MODE: "1"
+      CLIPSAVE_REDIS_URL: redis://:${CLIPSAVE_REDIS_PASSWORD:?Set CLIPSAVE_REDIS_PASSWORD}@redis:6379/0
+      CLIPSAVE_SIGNING_SECRET: ${CLIPSAVE_SIGNING_SECRET:?Set CLIPSAVE_SIGNING_SECRET}
+      CLIPSAVE_FRONTEND_ORIGIN: ${CLIPSAVE_FRONTEND_ORIGIN:-http://localhost:3000}
+      CLIPSAVE_FORWARDED_ALLOW_IPS: ${CLIPSAVE_FORWARDED_ALLOW_IPS:-127.0.0.1}
+      CLIPSAVE_TURNSTILE_ENABLED: ${CLIPSAVE_TURNSTILE_ENABLED:-1}
+      CLIPSAVE_TURNSTILE_SECRET: ${CLIPSAVE_TURNSTILE_SECRET:?Set CLIPSAVE_TURNSTILE_SECRET}
+      CLIPSAVE_JOB_STORAGE_DIR: /var/lib/clipsave/jobs
+      CLIPSAVE_EGRESS_PROXY_URL: http://egress-proxy:4750
+      HTTP_PROXY: http://egress-proxy:4750
+      HTTPS_PROXY: http://egress-proxy:4750
+      NO_PROXY: redis,127.0.0.1,localhost
+      CLIPSAVE_SKIP_UPDATE_CHECK: "1"
+    volumes:
+      - clipsave_jobs:/var/lib/clipsave/jobs
+    tmpfs:
+      - /tmp:uid=10001,gid=10001,mode=1777
+      - /app/downloads:uid=10001,gid=10001,mode=0700
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      - public-net
+      - proxy-net
+      - backend-net
+    restart: unless-stopped
+
+  worker:
+    build:
+      context: .
+    command: ["python", "-m", "clipsave.worker.main"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      egress-proxy:
+        condition: service_healthy
+    environment:
+      CLIPSAVE_ENV: ${CLIPSAVE_ENV:-production}
+      CLIPSAVE_SERVER_MODE: "1"
+      CLIPSAVE_REDIS_URL: redis://:${CLIPSAVE_REDIS_PASSWORD:?Set CLIPSAVE_REDIS_PASSWORD}@redis:6379/0
+      CLIPSAVE_SIGNING_SECRET: ${CLIPSAVE_SIGNING_SECRET:?Set CLIPSAVE_SIGNING_SECRET}
+      CLIPSAVE_TURNSTILE_ENABLED: ${CLIPSAVE_TURNSTILE_ENABLED:-1}
+      CLIPSAVE_TURNSTILE_SECRET: ${CLIPSAVE_TURNSTILE_SECRET:?Set CLIPSAVE_TURNSTILE_SECRET}
+      CLIPSAVE_JOB_STORAGE_DIR: /var/lib/clipsave/jobs
+      CLIPSAVE_EGRESS_PROXY_URL: http://egress-proxy:4750
+      HTTP_PROXY: http://egress-proxy:4750
+      HTTPS_PROXY: http://egress-proxy:4750
+      NO_PROXY: redis,127.0.0.1,localhost
+      CLIPSAVE_SKIP_UPDATE_CHECK: "1"
+    volumes:
+      - clipsave_jobs:/var/lib/clipsave/jobs
+    tmpfs:
+      - /tmp:uid=10001,gid=10001,mode=1777
+      - /app/downloads:uid=10001,gid=10001,mode=0700
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      # Worker has NO route to public-net or the host; outbound traffic must traverse egress-proxy.
+      - proxy-net
+      - backend-net
+    restart: unless-stopped
+
+networks:
+  public-net:
+    driver: bridge
+  proxy-net:
+    driver: bridge
+    internal: true
+  backend-net:
+    driver: bridge
+    internal: true
+
+volumes:
+  clipsave_jobs:

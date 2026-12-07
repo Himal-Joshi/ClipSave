@@ -1,0 +1,136 @@
+name: ClipSave CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend-unit-and-security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+      - name: Run unit and security tests
+        run: pytest -v
+      - name: Run Ruff linter
+        run: ruff check .
+      - name: Run Mypy type checker
+        run: mypy clipsave
+      - name: Run Bandit security scan
+        run: bandit -r clipsave -c pyproject.toml
+      - name: Run pip-audit vulnerability scan
+        run: pip-audit -r requirements.txt
+
+  frontend-unit-and-bundle-check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install frontend dependencies
+        run: npm ci
+      - name: Lint and typecheck
+        run: |
+          npm run lint
+          npm run typecheck
+      - name: Run component tests
+        run: npm test
+      - name: Build production Next.js bundle
+        env:
+          NEXT_PUBLIC_API_BASE_URL: http://127.0.0.1:8000
+          NEXT_PUBLIC_TURNSTILE_SITE_KEY: 1x00000000000000000000AA
+        run: npm run build
+      - name: Verify no server secrets or CLIPSAVE_* vars leak into client bundle
+        env:
+          TEST_TURNSTILE_SECRET: 1x0000000000000000000000000000000AA
+        run: |
+          if grep -rn "$TEST_TURNSTILE_SECRET" .next/static; then
+            echo "ERROR: Turnstile secret leaked into frontend client bundle!"
+            exit 1
+          fi
+          if grep -rn "CLIPSAVE_" .next/static; then
+            echo "ERROR: Server CLIPSAVE_* env var leaked into frontend client bundle!"
+            exit 1
+          fi
+          echo "Bundle exposure check passed."
+      - name: Install Playwright Chromium and run mocked UI flow
+        run: |
+          npx playwright install --with-deps chromium
+          npx playwright test
+
+  docker-and-fullstack-e2e-linux:
+    runs-on: ubuntu-latest
+    needs: [backend-unit-and-security, frontend-unit-and-bundle-check]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install Python test dependencies
+        run: pip install -r requirements-dev.txt
+      - name: Generate ephemeral CI secrets and Turnstile test keys
+        run: |
+          echo "CLIPSAVE_REDIS_PASSWORD=$(python -c 'import secrets; print(secrets.token_urlsafe(24))')" >> "$GITHUB_ENV"
+          echo "CLIPSAVE_SIGNING_SECRET=$(python -c 'import secrets; print(secrets.token_urlsafe(48))')" >> "$GITHUB_ENV"
+          echo "CLIPSAVE_ENV=production" >> "$GITHUB_ENV"
+          echo "CLIPSAVE_FORWARDED_ALLOW_IPS=127.0.0.1" >> "$GITHUB_ENV"
+          echo "CLIPSAVE_FRONTEND_ORIGIN=http://127.0.0.1:3000" >> "$GITHUB_ENV"
+          echo "CLIPSAVE_TURNSTILE_ENABLED=1" >> "$GITHUB_ENV"
+          echo "CLIPSAVE_TURNSTILE_SECRET=1x0000000000000000000000000000000AA" >> "$GITHUB_ENV"
+      - name: Start Docker Compose stack
+        run: docker compose up --build -d
+      - name: Wait for API health
+        run: |
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8000/api/health; then
+              exit 0
+            fi
+            sleep 2
+          done
+          docker compose logs
+          exit 1
+      - name: Run Docker security and network isolation integration tests
+        run: pytest -m integration tests/integration/test_docker_stack.py -v
+      - name: Build frontend and run real full-stack Playwright E2E against Compose
+        working-directory: frontend
+        env:
+          NEXT_PUBLIC_API_BASE_URL: http://127.0.0.1:8000
+          NEXT_PUBLIC_TURNSTILE_SITE_KEY: 1x00000000000000000000AA
+        run: |
+          npm ci
+          npm run build
+          if grep -rn "1x0000000000000000000000000000000AA" .next/static; then
+            echo "ERROR: Turnstile secret found in .next/static!"
+            exit 1
+          fi
+          if grep -rn "CLIPSAVE_" .next/static; then
+            echo "ERROR: CLIPSAVE_* var found in .next/static!"
+            exit 1
+          fi
+          npx playwright install --with-deps chromium
+          npx playwright test --config=playwright.fullstack.config.ts
+      - name: Dump compose logs on failure
+        if: failure()
+        run: docker compose logs
+      - name: Tear down Docker Compose stack
+        if: always()
+        run: docker compose down -v

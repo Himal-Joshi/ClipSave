@@ -12,17 +12,25 @@
 
 ## 2. Host Hardening (Ubuntu / Debian VPS)
 
-### Firewall (`ufw`)
-Allow only SSH (key-only), HTTP, and HTTPS — never expose Redis (`6379`), FastAPI (`8000`), or Next.js (`3000`):
+### Firewall (`ufw` + Cloudflare-Only Origin Access)
+Allow ONLY SSH (key-only) and HTTP/HTTPS (`80`/`443`) from Cloudflare's official IPv4 & IPv6 CIDR ranges so attackers cannot bypass Cloudflare WAF or spoof `CF-Connecting-Ip` directly against the origin. Never expose Redis (`6379`), FastAPI (`8000`), or Next.js (`3000`):
 ```bash
 sudo ufw default deny incoming
 sudo ufw default allow outgoing
 sudo ufw allow 22/tcp comment 'SSH key-only admin'
-sudo ufw allow 80/tcp comment 'HTTP redirect to HTTPS'
-sudo ufw allow 443/tcp comment 'HTTPS via Cloudflare/Caddy'
+
+# Allow ports 80/443 strictly from Cloudflare IPv4 & IPv6 CIDRs
+for cidr in $(curl -fsS https://www.cloudflare.com/ips-v4) $(curl -fsS https://www.cloudflare.com/ips-v6); do
+  sudo ufw allow proto tcp from "$cidr" to any port 80,443 comment 'Cloudflare edge only'
+done
+
 sudo ufw enable
 sudo ufw status verbose
 ```
+
+### Rate-Limiting Trust Model
+- **Primary anti-abuse controls**: verified client IP (`CLIPSAVE_INFO_RATE_LIMIT_*`, `CLIPSAVE_JOBS_RATE_LIMIT_*`, `CLIPSAVE_UPLOAD_RATE_LIMIT_*`, `CLIPSAVE_DOWNLOAD_RATE_LIMIT_*`) backed by Redis plus Cloudflare Turnstile server-side verification (`siteverify`).
+- **Session header convenience**: `X-ClipSave-Session` (HMAC-signed anonymous ID) allows users behind a shared NAT to retain separate session tracking; minting new sessions never resets or bypasses the per-IP counter.
 
 ### SSH Hardening & `fail2ban`
 In `/etc/ssh/sshd_config`:

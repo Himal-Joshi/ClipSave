@@ -11,7 +11,8 @@ RUN apt-get update \
     && apt-get upgrade -y --no-install-recommends \
     && apt-get install -y --no-install-recommends ffmpeg ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
-    && test -x /usr/bin/ffmpeg
+    && test -x /usr/bin/ffmpeg \
+    && test -x /usr/bin/ffprobe
 
 WORKDIR /app
 

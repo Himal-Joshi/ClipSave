@@ -1,7 +1,23 @@
-export type JobType = "video" | "audio";
+export type JobType = "video" | "audio" | "compress" | "subtitle" | "thumbnail" | "batch";
 export type VideoQuality = "best" | "1080" | "720" | "480";
-export type AudioFormat = "mp3" | "m4a" | "wav";
+export type VideoFormat = "mp4" | "webm" | "mkv" | "gif";
+export type AudioFormat = "mp3" | "m4a" | "wav" | "ogg";
 export type AudioBitrate = "128" | "192" | "320";
+export type SubtitleFormat = "srt" | "vtt";
+export type ThumbnailFormat = "jpg" | "png";
+export type UploadTargetFormat =
+  | "mp4"
+  | "webm"
+  | "mkv"
+  | "gif"
+  | "mp3"
+  | "m4a"
+  | "wav"
+  | "ogg"
+  | "srt"
+  | "vtt"
+  | "jpg"
+  | "png";
 
 export interface MediaFormatItem {
   format_id: string;
@@ -27,6 +43,23 @@ export interface JobCreatePayload {
   quality: VideoQuality;
   format: AudioFormat;
   bitrate: AudioBitrate;
+  target_format?: UploadTargetFormat;
+  start_seconds?: number;
+  end_seconds?: number;
+  target_size_mb?: number;
+  thumbnail_time_seconds?: number;
+  batch_urls?: string[];
+  turnstile_token?: string | null;
+}
+
+export interface UploadConvertPayload {
+  file: File;
+  target_format: UploadTargetFormat;
+  bitrate: AudioBitrate;
+  start_seconds?: number;
+  end_seconds?: number;
+  target_size_mb?: number;
+  thumbnail_time_seconds?: number;
   turnstile_token?: string | null;
 }
 
@@ -112,6 +145,42 @@ export async function createMediaJob(payload: JobCreatePayload): Promise<JobCrea
     method: "POST",
     headers: buildJsonHeaders(),
     body: JSON.stringify(payload),
+  });
+  captureSessionHeader(res);
+  if (!res.ok) {
+    throw new Error(await parseErrorDetail(res));
+  }
+  return (await res.json()) as JobCreateResponse;
+}
+
+export async function uploadLocalMedia(payload: UploadConvertPayload): Promise<JobCreateResponse> {
+  const form = new FormData();
+  form.append("file", payload.file);
+  form.append("target_format", payload.target_format);
+  form.append("bitrate", payload.bitrate);
+  if (payload.start_seconds !== undefined) {
+    form.append("start_seconds", String(payload.start_seconds));
+  }
+  if (payload.end_seconds !== undefined) {
+    form.append("end_seconds", String(payload.end_seconds));
+  }
+  if (payload.target_size_mb !== undefined) {
+    form.append("target_size_mb", String(payload.target_size_mb));
+  }
+  if (payload.thumbnail_time_seconds !== undefined) {
+    form.append("thumbnail_time_seconds", String(payload.thumbnail_time_seconds));
+  }
+  if (payload.turnstile_token) {
+    form.append("turnstile_token", payload.turnstile_token);
+  }
+  const headers: Record<string, string> = {};
+  if (activeSessionToken) {
+    headers["X-ClipSave-Session"] = activeSessionToken;
+  }
+  const res = await fetch(`${getApiBaseUrl()}/api/uploads`, {
+    method: "POST",
+    headers,
+    body: form,
   });
   captureSessionHeader(res);
   if (!res.ok) {

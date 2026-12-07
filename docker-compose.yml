@@ -76,6 +76,9 @@ services:
       CLIPSAVE_TURNSTILE_SECRET: ${CLIPSAVE_TURNSTILE_SECRET:?Set CLIPSAVE_TURNSTILE_SECRET}
       CLIPSAVE_INFO_RATE_LIMIT_MAX_REQUESTS: ${CLIPSAVE_INFO_RATE_LIMIT_MAX_REQUESTS:-10}
       CLIPSAVE_JOBS_RATE_LIMIT_MAX_REQUESTS: ${CLIPSAVE_JOBS_RATE_LIMIT_MAX_REQUESTS:-5}
+      CLIPSAVE_UPLOAD_RATE_LIMIT_MAX_REQUESTS: ${CLIPSAVE_UPLOAD_RATE_LIMIT_MAX_REQUESTS:-5}
+      CLIPSAVE_DOWNLOAD_RATE_LIMIT_MAX_REQUESTS: ${CLIPSAVE_DOWNLOAD_RATE_LIMIT_MAX_REQUESTS:-30}
+      CLIPSAVE_UPLOAD_MAX_MB: ${CLIPSAVE_UPLOAD_MAX_MB:-100}
       CLIPSAVE_JOB_MAX_RETRIES: ${CLIPSAVE_JOB_MAX_RETRIES:-2}
       CLIPSAVE_DISK_CAP_MB: ${CLIPSAVE_DISK_CAP_MB:-2048}
       CLIPSAVE_LOG_FORMAT: ${CLIPSAVE_LOG_FORMAT:-json}
@@ -145,6 +148,46 @@ services:
     networks:
       # Worker has NO route to public-net or the host; outbound traffic must traverse egress-proxy.
       - proxy-net
+      - backend-net
+    restart: unless-stopped
+
+  worker-offline:
+    build:
+      context: .
+    command: ["python", "-m", "clipsave.worker.main"]
+    mem_limit: 1536m
+    cpus: "2.0"
+    pids_limit: 256
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      CLIPSAVE_ENV: ${CLIPSAVE_ENV:-production}
+      CLIPSAVE_SERVER_MODE: "1"
+      CLIPSAVE_PROCESS_ROLE: "worker-offline"
+      CLIPSAVE_WORKER_CONCURRENCY: ${CLIPSAVE_WORKER_CONCURRENCY:-2}
+      CLIPSAVE_JOB_MAX_RETRIES: ${CLIPSAVE_JOB_MAX_RETRIES:-2}
+      CLIPSAVE_DISK_CAP_MB: ${CLIPSAVE_DISK_CAP_MB:-2048}
+      CLIPSAVE_CLEANUP_INTERVAL_SECONDS: ${CLIPSAVE_CLEANUP_INTERVAL_SECONDS:-180}
+      CLIPSAVE_LOG_FORMAT: ${CLIPSAVE_LOG_FORMAT:-json}
+      CLIPSAVE_REDIS_URL: redis://:${CLIPSAVE_REDIS_PASSWORD:?Set CLIPSAVE_REDIS_PASSWORD}@redis:6379/0
+      CLIPSAVE_SIGNING_SECRET: ${CLIPSAVE_SIGNING_SECRET:?Set CLIPSAVE_SIGNING_SECRET}
+      CLIPSAVE_TURNSTILE_ENABLED: ${CLIPSAVE_TURNSTILE_ENABLED:-1}
+      CLIPSAVE_TURNSTILE_SECRET: ${CLIPSAVE_TURNSTILE_SECRET:?Set CLIPSAVE_TURNSTILE_SECRET}
+      CLIPSAVE_JOB_STORAGE_DIR: /var/lib/clipsave/jobs
+      CLIPSAVE_SKIP_UPDATE_CHECK: "1"
+    volumes:
+      - clipsave_jobs:/var/lib/clipsave/jobs
+    tmpfs:
+      - /tmp:uid=10001,gid=10001,mode=1777
+      - /app/downloads:uid=10001,gid=10001,mode=0700
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    networks:
+      # Offline worker has ZERO internet/egress-proxy access: isolated strictly to backend-net.
       - backend-net
     restart: unless-stopped
 

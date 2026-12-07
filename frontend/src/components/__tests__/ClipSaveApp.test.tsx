@@ -121,4 +121,49 @@ describe("ClipSaveApp", () => {
 
     expect(await screen.findByRole("alert")).toHaveTextContent(/valid public http/i);
   });
+
+  it("supports uploading local media files for offline conversion", async () => {
+    vi.stubEnv("NEXT_PUBLIC_TURNSTILE_SITE_KEY", "");
+    const user = userEvent.setup();
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          job_id: "job_upload_123",
+          status: "queued",
+          notice: "Only download content you own or have permission to save.",
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          job_id: "job_upload_123",
+          status: "done",
+          progress: 100,
+          platform: "Local File",
+          title: "sample",
+          download_url: "/api/download/upload-dl.sig",
+          error: null,
+        }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(<ClipSaveApp />);
+    await user.click(screen.getByRole("tab", { name: /upload file/i }));
+
+    const file = new File([new Uint8Array(64)], "sample.mp4", { type: "video/mp4" });
+    await user.upload(screen.getByLabelText(/local media file/i), file);
+    await user.selectOptions(screen.getByLabelText(/target output format/i), "webm");
+    await user.click(screen.getByRole("button", { name: /convert upload to webm/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "100");
+    });
+    expect(screen.getByRole("link", { name: /download file/i })).toHaveAttribute(
+      "href",
+      expect.stringContaining("/api/download/upload-dl.sig")
+    );
+  });
 });

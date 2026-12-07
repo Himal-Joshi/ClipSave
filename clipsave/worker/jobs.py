@@ -33,9 +33,18 @@ from clipsave.security import sign_token, verify_signed_token
 
 _CONTENT_TYPES: dict[str, str] = {
     "mp4": "video/mp4",
+    "webm": "video/webm",
+    "mkv": "video/x-matroska",
+    "gif": "image/gif",
     "mp3": "audio/mpeg",
     "m4a": "audio/mp4",
     "wav": "audio/wav",
+    "ogg": "audio/ogg",
+    "srt": "application/x-subrip; charset=utf-8",
+    "vtt": "text/vtt; charset=utf-8",
+    "jpg": "image/jpeg",
+    "png": "image/png",
+    "zip": "application/zip",
 }
 
 
@@ -258,11 +267,20 @@ class JobStore:
 def execute_media_job(
     *,
     job_id: str,
-    url: str,
+    url: str = "",
     job_type: str,
     quality: str = "best",
     audio_format: str = "mp3",
     bitrate: str = "192",
+    target_format: str | None = None,
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+    target_size_mb: int | None = None,
+    thumbnail_time_seconds: float = 1.0,
+    input_path: str | None = None,
+    input_ext: str | None = None,
+    batch_urls: list[str] | None = None,
+    title: str | None = None,
     redis_client: Redis | None = None,
     settings: Settings | None = None,
     engine: MediaEngine | None = None,
@@ -285,7 +303,8 @@ def execute_media_job(
         shutil.rmtree(job_dir, ignore_errors=True)
         return
 
-    logger.info("Processing job %s (%s) for %s", job_id, job_type, redact_url(url))
+    log_target = redact_url(url) if url else "<local-upload>"
+    logger.info("Processing job %s (%s) for %s", job_id, job_type, log_target)
 
     last_reported = {"pct": 5}
 
@@ -302,7 +321,66 @@ def execute_media_job(
 
     try:
         if engine is not None and not use_subprocess_isolation:
-            if job_type == "video":
+            if job_type == "upload_convert":
+                if not input_path or not input_ext:
+                    raise ValidationError("Missing uploaded input file metadata.")
+                result = engine.convert_local_file(
+                    input_path=Path(input_path),
+                    input_ext=input_ext,
+                    target_format=target_format or audio_format,
+                    output_dir=job_dir,
+                    title=title or "clipsave_upload",
+                    bitrate=bitrate,
+                    start_seconds=start_seconds,
+                    end_seconds=end_seconds,
+                    target_size_mb=target_size_mb,
+                    thumbnail_time_seconds=thumbnail_time_seconds,
+                    progress_callback=_on_progress,
+                    timeout_seconds=cfg.job_timeout_seconds,
+                )
+            elif job_type == "batch":
+                result = engine.run_batch_zip(
+                    urls=batch_urls or ([url] if url else []),
+                    output_dir=job_dir,
+                    mode="audio"
+                    if (target_format or "").lower() in {"mp3", "m4a", "wav", "ogg"}
+                    else "video",
+                    target_format=target_format or "mp4",
+                    quality=quality,
+                    bitrate=bitrate,
+                    progress_callback=_on_progress,
+                )
+            elif job_type in {"compress", "subtitle", "thumbnail"} or (
+                start_seconds is not None
+                or end_seconds is not None
+                or target_size_mb is not None
+                or (target_format and target_format.lower() not in {"mp4", "mp3", "m4a", "wav"})
+            ):
+                eff_fmt = target_format or (
+                    "mp4"
+                    if job_type == "compress"
+                    else (
+                        "srt"
+                        if job_type == "subtitle"
+                        else "jpg"
+                        if job_type == "thumbnail"
+                        else audio_format
+                    )
+                )
+                result = engine.run_url_conversion(
+                    url=url,
+                    target_format=eff_fmt,
+                    output_dir=job_dir,
+                    quality=quality,
+                    bitrate=bitrate,
+                    start_seconds=start_seconds,
+                    end_seconds=end_seconds,
+                    target_size_mb=target_size_mb,
+                    thumbnail_time_seconds=thumbnail_time_seconds,
+                    progress_callback=_on_progress,
+                    timeout_seconds=cfg.job_timeout_seconds,
+                )
+            elif job_type == "video":
                 result = engine.download_video(
                     url, quality=quality, progress_callback=_on_progress, output_dir=job_dir
                 )
@@ -323,6 +401,15 @@ def execute_media_job(
                 quality=quality,
                 audio_format=audio_format,
                 bitrate=bitrate,
+                target_format=target_format,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+                target_size_mb=target_size_mb,
+                thumbnail_time_seconds=thumbnail_time_seconds,
+                input_path=input_path,
+                input_ext=input_ext,
+                batch_urls=batch_urls,
+                title=title,
                 progress_callback=_on_progress,
                 timeout_seconds=cfg.job_timeout_seconds,
             )
@@ -407,4 +494,10 @@ def execute_media_job(
                 message="Unexpected worker failure.",
             )
     finally:
+        # Never retain uploaded source files after processing finishes
+        if input_path:
+            with contextlib.suppress(OSError):
+                p = Path(input_path).resolve()
+                if p.is_relative_to(job_dir) and p.is_file():
+                    p.unlink(missing_ok=True)
         store.cleanup_expired_directories()

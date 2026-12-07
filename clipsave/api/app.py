@@ -38,6 +38,7 @@ def create_app(
     settings: Settings | None = None,
     redis_client: Redis | None = None,
     queue: Any = None,
+    offline_queue: Any = None,
     engine: MediaEngine | None = None,
     resolver: ResolverFn | None = None,
     thumbnail_transport: httpx.BaseTransport | None = None,
@@ -72,12 +73,22 @@ def create_app(
 
     conn = redis_client or Redis.from_url(cfg.redis_url)
     rq_queue = queue if queue is not None else Queue(cfg.rq_queue_name, connection=conn)
+    convert_queue = (
+        offline_queue
+        if offline_queue is not None
+        else (
+            Queue(cfg.rq_convert_queue_name, connection=conn)
+            if isinstance(rq_queue, Queue)
+            else rq_queue
+        )
+    )
     media_engine = engine or MediaEngine(settings=cfg, resolver=resolver)
 
     router = create_router(
         settings=cfg,
         redis_client=conn,
         queue=rq_queue,
+        offline_queue=convert_queue,
         engine=media_engine,
         resolver=resolver,
         thumbnail_transport=thumbnail_transport,

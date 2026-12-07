@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import secrets
+import shutil
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import httpx
 import yt_dlp.version
-from fastapi import APIRouter, HTTPException, Request, Response, status
+from fastapi import APIRouter, File, Form, HTTPException, Request, Response, UploadFile, status
 from fastapi.responses import StreamingResponse
 from redis import Redis
 from rq import Queue, Retry, Worker
@@ -24,6 +26,7 @@ from clipsave.api.rate_limit import (
     resolve_session_id,
 )
 from clipsave.api.schemas import (
+    AudioBitrate,
     FormatItemResponse,
     HealthResponse,
     InfoRequest,
@@ -31,7 +34,9 @@ from clipsave.api.schemas import (
     JobCreateRequest,
     JobCreateResponse,
     JobStatusResponse,
+    JobType,
     MetricsResponse,
+    UploadTargetFormat,
 )
 from clipsave.api.thumbnails import fetch_proxied_thumbnail, register_thumbnail_token
 from clipsave.api.turnstile import verify_turnstile_token
@@ -54,12 +59,19 @@ from clipsave.exceptions import (
     ValidationError,
 )
 from clipsave.logging_utils import get_logger, redact_url, scrub_sensitive_text, strip_url_query
+from clipsave.media_safety import (
+    probe_media_safely,
+    resolve_ffmpeg_binaries,
+    validate_magic_and_scan_polyglot,
+)
 from clipsave.platforms import detect_platform
 from clipsave.security import (
     ALLOWED_OUTPUT_EXTENSIONS,
+    ALLOWED_UPLOAD_EXTENSIONS,
     ResolverFn,
     reverify_url_dns,
     safe_content_disposition,
+    sanitize_filename,
     validate_url,
     verify_output_file,
 )
@@ -245,6 +257,7 @@ def create_router(
     settings: Settings,
     redis_client: Redis,
     queue: Any,
+    offline_queue: Any = None,
     engine: MediaEngine,
     resolver: ResolverFn | None = None,
     thumbnail_transport: httpx.BaseTransport | None = None,
@@ -254,6 +267,7 @@ def create_router(
     router = APIRouter(prefix="/api")
     logger = get_logger("clipsave.api", settings.log_level, settings.log_format)
     store = JobStore(redis_client, settings)
+    convert_queue = offline_queue if offline_queue is not None else queue
 
     @router.post("/info", response_model=InfoResponse)
     def post_info(payload: InfoRequest, request: Request, response: Response) -> InfoResponse:
@@ -320,7 +334,10 @@ def create_router(
             enforce_ip_not_blocked(
                 redis_client, client_ip=client_ip, secret=settings.signing_secret
             )
-            enforce_url_not_blocked(redis_client, url=payload.url)
+            if payload.url:
+                enforce_url_not_blocked(redis_client, url=payload.url)
+            for item_url in payload.batch_urls or []:
+                enforce_url_not_blocked(redis_client, url=item_url)
             session_id = _resolve_or_issue_session(request, response, settings.signing_secret)
             enforce_rate_limit(
                 redis_client,
@@ -342,22 +359,58 @@ def create_router(
             enforce_queue_backpressure(queue, max_queued_jobs=settings.max_queued_jobs)
             enforce_disk_cap(settings.job_storage_dir, disk_cap_bytes=settings.disk_cap_bytes)
 
-            validated = validate_url(
-                payload.url, max_length=settings.max_url_length, resolver=resolver
-            )
-            reverify_url_dns(validated, resolver=resolver)
-            enforce_url_not_blocked(redis_client, url=validated.url)
-            platform = detect_platform(validated.url)
+            if (
+                payload.start_seconds is not None
+                and payload.end_seconds is not None
+                and (payload.end_seconds - payload.start_seconds) > settings.max_clip_seconds
+            ):
+                raise ValidationError("Requested trim range exceeds maximum allowed duration.")
+            if (
+                payload.target_size_mb is not None
+                and payload.target_size_mb > settings.max_filesize_mb
+            ):
+                raise ValidationError("Requested target size exceeds maximum allowed file size.")
+
+            validated_batch: list[str] = []
+            if payload.type == JobType.batch:
+                raw_urls = payload.batch_urls or ([payload.url] if payload.url else [])
+                if len(raw_urls) > settings.batch_max_items:
+                    raise ValidationError("Batch URL count exceeds maximum allowed items.")
+                for item_url in raw_urls:
+                    item_val = validate_url(
+                        item_url, max_length=settings.max_url_length, resolver=resolver
+                    )
+                    reverify_url_dns(item_val, resolver=resolver)
+                    enforce_url_not_blocked(redis_client, url=item_val.url)
+                    validated_batch.append(item_val.url)
+                primary_url = validated_batch[0]
+                platform = "Batch Archive"
+            else:
+                validated = validate_url(
+                    payload.url, max_length=settings.max_url_length, resolver=resolver
+                )
+                reverify_url_dns(validated, resolver=resolver)
+                enforce_url_not_blocked(redis_client, url=validated.url)
+                primary_url = validated.url
+                platform = detect_platform(validated.url)
 
             job_id = store.create_job(platform=platform, job_type=payload.type.value)
             enqueue_kwargs: dict[str, Any] = {
                 "kwargs": {
                     "job_id": job_id,
-                    "url": validated.url,
+                    "url": primary_url,
                     "job_type": payload.type.value,
                     "quality": payload.quality.value,
                     "audio_format": payload.format.value,
                     "bitrate": payload.bitrate.value,
+                    "target_format": payload.target_format.value
+                    if payload.target_format
+                    else None,
+                    "start_seconds": payload.start_seconds,
+                    "end_seconds": payload.end_seconds,
+                    "target_size_mb": payload.target_size_mb,
+                    "thumbnail_time_seconds": payload.thumbnail_time_seconds,
+                    "batch_urls": validated_batch or None,
                 },
                 "job_id": job_id,
                 "job_timeout": settings.job_timeout_seconds + 15,
@@ -372,7 +425,7 @@ def create_router(
                 "Enqueued job %s (%s) for %s",
                 job_id,
                 payload.type.value,
-                redact_url(validated.url),
+                redact_url(primary_url),
             )
             return JobCreateResponse(
                 job_id=job_id,
@@ -384,6 +437,160 @@ def create_router(
                 "POST /api/jobs rejected (%s) for %s: %s",
                 type(exc).__name__,
                 redact_url(payload.url),
+                scrub_sensitive_text(str(exc)),
+            )
+            raise _map_api_error(exc) from exc
+
+    @router.post(
+        "/uploads",
+        response_model=JobCreateResponse,
+        status_code=status.HTTP_202_ACCEPTED,
+    )
+    async def post_uploads(
+        request: Request,
+        response: Response,
+        file: Annotated[UploadFile, File()],
+        target_format: Annotated[UploadTargetFormat, Form()] = UploadTargetFormat.mp4,
+        bitrate: Annotated[AudioBitrate, Form()] = AudioBitrate.b192,
+        start_seconds: Annotated[float | None, Form()] = None,
+        end_seconds: Annotated[float | None, Form()] = None,
+        target_size_mb: Annotated[int | None, Form()] = None,
+        thumbnail_time_seconds: Annotated[float, Form()] = 1.0,
+        turnstile_token: Annotated[str | None, Form()] = None,
+    ) -> JobCreateResponse:
+        job_dir: Path | None = None
+        job_id: str | None = None
+        try:
+            client_ip = _client_ip(request)
+            enforce_ip_not_blocked(
+                redis_client, client_ip=client_ip, secret=settings.signing_secret
+            )
+            session_id = _resolve_or_issue_session(request, response, settings.signing_secret)
+            enforce_rate_limit(
+                redis_client,
+                client_ip=client_ip,
+                secret=settings.signing_secret,
+                window_seconds=settings.upload_rate_limit_window_seconds,
+                max_requests=settings.upload_rate_limit_max_requests,
+                scope="upload",
+                session_id=session_id,
+            )
+            if settings.turnstile_enabled:
+                verify_turnstile_token(
+                    turnstile_token,
+                    secret=settings.turnstile_secret,
+                    remote_ip=client_ip,
+                    proxy_url=settings.egress_proxy_url,
+                    transport=turnstile_transport,
+                )
+            enforce_queue_backpressure(convert_queue, max_queued_jobs=settings.max_queued_jobs)
+            enforce_disk_cap(settings.job_storage_dir, disk_cap_bytes=settings.disk_cap_bytes)
+
+            if start_seconds is not None and (start_seconds < 0 or start_seconds > 3600):
+                raise ValidationError("Invalid trim start time.")
+            if end_seconds is not None and (
+                end_seconds <= (start_seconds or 0.0)
+                or (end_seconds - (start_seconds or 0.0)) > settings.max_clip_seconds
+            ):
+                raise ValidationError("Invalid trim end time.")
+            if target_size_mb is not None and (
+                target_size_mb < 1 or target_size_mb > settings.max_filesize_mb
+            ):
+                raise ValidationError("Target size out of bounds.")
+
+            raw_name = Path((file.filename or "upload").replace("\\", "/")).name
+            input_ext = Path(raw_name).suffix.lower().lstrip(".")
+            if not input_ext or input_ext not in ALLOWED_UPLOAD_EXTENSIONS:
+                raise ValidationError("Unsupported upload file extension.")
+
+            safe_title = sanitize_filename(Path(raw_name).stem, max_length=80)
+            job_id = store.create_job(platform="Local File", job_type=JobType.upload_convert.value)
+            base_dir = settings.job_storage_dir.resolve()
+            job_dir = (base_dir / job_id).resolve()
+            if not job_dir.is_relative_to(base_dir):
+                raise SecurityError("Invalid job directory path.")
+            job_dir.mkdir(parents=True, exist_ok=True)
+
+            stored_name = f"upload_{secrets.token_urlsafe(12)}.{input_ext}"
+            upload_path = (job_dir / stored_name).resolve()
+            if not upload_path.is_relative_to(job_dir):
+                raise SecurityError("Invalid upload destination path.")
+
+            written = 0
+            try:
+                with upload_path.open("wb") as out_fh:
+                    while chunk := await file.read(_STREAM_CHUNK_BYTES):
+                        written += len(chunk)
+                        if written > settings.upload_max_bytes:
+                            raise ValidationError("Uploaded file exceeds size cap.")
+                        out_fh.write(chunk)
+            finally:
+                await file.close()
+
+            forced_demuxer = validate_magic_and_scan_polyglot(
+                upload_path,
+                expected_ext=input_ext,
+                max_bytes=settings.upload_max_bytes,
+            )
+
+            if settings.server_mode or shutil.which("ffprobe"):
+                _, ffprobe_bin = resolve_ffmpeg_binaries(settings.ffmpeg_path)
+                probed = probe_media_safely(
+                    upload_path,
+                    forced_format=forced_demuxer,
+                    ffprobe_bin=ffprobe_bin,
+                    max_duration_seconds=settings.max_duration_seconds,
+                    max_width=settings.max_resolution_width,
+                    max_height=settings.max_resolution_height,
+                    max_filesize_bytes=settings.upload_max_bytes,
+                    memory_mb=min(512, settings.subprocess_memory_mb),
+                )
+                if target_format.value in {"srt", "vtt"} and probed.subtitle_count <= 0:
+                    raise ValidationError("Uploaded media contains no subtitle stream.")
+
+            enqueue_kwargs: dict[str, Any] = {
+                "kwargs": {
+                    "job_id": job_id,
+                    "url": "",
+                    "job_type": JobType.upload_convert.value,
+                    "bitrate": bitrate.value,
+                    "target_format": target_format.value,
+                    "start_seconds": start_seconds,
+                    "end_seconds": end_seconds,
+                    "target_size_mb": target_size_mb,
+                    "thumbnail_time_seconds": thumbnail_time_seconds,
+                    "input_path": str(upload_path),
+                    "input_ext": input_ext,
+                    "title": safe_title,
+                },
+                "job_id": job_id,
+                "job_timeout": settings.job_timeout_seconds + 15,
+                "ttl": settings.job_timeout_seconds + 300,
+                "result_ttl": 0,
+                "failure_ttl": settings.dead_letter_ttl_seconds,
+            }
+            if isinstance(convert_queue, Queue) and settings.job_max_retries > 0:
+                enqueue_kwargs["retry"] = Retry(max=settings.job_max_retries, interval=[5, 15])
+            convert_queue.enqueue(execute_media_job, **enqueue_kwargs)
+            logger.info(
+                "Enqueued offline upload conversion %s (%s -> %s)",
+                job_id,
+                input_ext,
+                target_format.value,
+            )
+            return JobCreateResponse(
+                job_id=job_id,
+                status="queued",
+                notice=LEGAL_NOTICE,
+            )
+        except ClipSaveError as exc:
+            if job_dir is not None:
+                shutil.rmtree(job_dir, ignore_errors=True)
+            if job_id is not None:
+                redis_client.delete(store._job_key(job_id))
+            logger.warning(
+                "POST /api/uploads rejected (%s): %s",
+                type(exc).__name__,
                 scrub_sensitive_text(str(exc)),
             )
             raise _map_api_error(exc) from exc
@@ -410,8 +617,22 @@ def create_router(
             raise _map_api_error(exc) from exc
 
     @router.get("/download/{token}")
-    def download_artifact(token: str) -> StreamingResponse:
+    def download_artifact(token: str, request: Request, response: Response) -> StreamingResponse:
         try:
+            client_ip = _client_ip(request)
+            enforce_ip_not_blocked(
+                redis_client, client_ip=client_ip, secret=settings.signing_secret
+            )
+            session_id = _resolve_or_issue_session(request, response, settings.signing_secret)
+            enforce_rate_limit(
+                redis_client,
+                client_ip=client_ip,
+                secret=settings.signing_secret,
+                window_seconds=settings.download_rate_limit_window_seconds,
+                max_requests=settings.download_rate_limit_max_requests,
+                scope="download",
+                session_id=session_id,
+            )
             claim = store.claim_download(token)
             out_path = Path(str(claim["output_path"])).resolve()
             job_dir = str(claim["job_dir"])

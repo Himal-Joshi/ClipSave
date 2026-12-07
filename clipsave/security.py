@@ -27,9 +27,17 @@ from clipsave.exceptions import (
 
 ALLOWED_SCHEMES: frozenset[str] = frozenset({"http", "https"})
 ALLOWED_VIDEO_QUALITIES: frozenset[str] = frozenset({"1080", "720", "480", "best"})
-ALLOWED_AUDIO_FORMATS: frozenset[str] = frozenset({"mp3", "m4a", "wav"})
+ALLOWED_VIDEO_FORMATS: frozenset[str] = frozenset({"mp4", "webm", "mkv", "gif"})
+ALLOWED_AUDIO_FORMATS: frozenset[str] = frozenset({"mp3", "m4a", "wav", "ogg"})
 ALLOWED_AUDIO_BITRATES: frozenset[str] = frozenset({"128", "192", "320"})
-ALLOWED_OUTPUT_EXTENSIONS: frozenset[str] = frozenset({"mp4", "mp3", "m4a", "wav"})
+ALLOWED_SUBTITLE_FORMATS: frozenset[str] = frozenset({"srt", "vtt"})
+ALLOWED_THUMBNAIL_FORMATS: frozenset[str] = frozenset({"jpg", "png"})
+ALLOWED_UPLOAD_EXTENSIONS: frozenset[str] = frozenset(
+    {"mp4", "mov", "m4v", "mkv", "webm", "mp3", "m4a", "wav", "ogg", "flac", "gif"}
+)
+ALLOWED_OUTPUT_EXTENSIONS: frozenset[str] = frozenset(
+    {"mp4", "webm", "mkv", "gif", "mp3", "m4a", "wav", "ogg", "srt", "vtt", "jpg", "png", "zip"}
+)
 
 THUMBNAIL_ALLOWED_DOMAINS: tuple[str, ...] = (
     "i.ytimg.com",

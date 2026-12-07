@@ -201,7 +201,7 @@ def test_extract_audio_validates_format_and_bitrate(tmp_path: Path, monkeypatch)
     engine = MediaEngine(settings=settings, ydl_factory=factory, resolver=_public_resolver)
     with pytest.raises(ValidationError):
         engine.extract_audio(
-            "https://www.youtube.com/watch?v=aud1", audio_format="ogg", bitrate="192"
+            "https://www.youtube.com/watch?v=aud1", audio_format="flac", bitrate="192"
         )
     with pytest.raises(ValidationError):
         engine.extract_audio(

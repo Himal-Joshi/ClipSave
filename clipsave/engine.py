@@ -33,10 +33,22 @@ from clipsave.exceptions import (
     ValidationError,
 )
 from clipsave.logging_utils import get_logger, redact_url
+from clipsave.media_safety import (
+    EXT_TO_FORCED_DEMUXER,
+    build_safe_ffmpeg_command,
+    package_safe_zip,
+    probe_media_safely,
+    resolve_ffmpeg_binaries,
+    validate_magic_and_scan_polyglot,
+)
 from clipsave.platforms import detect_platform
 from clipsave.security import (
     ALLOWED_AUDIO_BITRATES,
     ALLOWED_AUDIO_FORMATS,
+    ALLOWED_OUTPUT_EXTENSIONS,
+    ALLOWED_SUBTITLE_FORMATS,
+    ALLOWED_THUMBNAIL_FORMATS,
+    ALLOWED_VIDEO_FORMATS,
     ALLOWED_VIDEO_QUALITIES,
     ResolverFn,
     resolve_safe_output_path,
@@ -592,20 +604,327 @@ class MediaEngine:
             output_dir=output_dir,
         )
 
+    def convert_local_file(
+        self,
+        *,
+        input_path: Path,
+        input_ext: str,
+        target_format: str,
+        output_dir: Path,
+        title: str = "clipsave_converted",
+        platform: str = "Local File",
+        bitrate: str = "192",
+        start_seconds: float | None = None,
+        end_seconds: float | None = None,
+        target_size_mb: int | None = None,
+        thumbnail_time_seconds: float = 1.0,
+        progress_callback: ProgressCallback | None = None,
+        timeout_seconds: int | None = None,
+    ) -> DownloadResult:
+        """Convert/trim/compress/extract an untrusted local media file via hardened ffmpeg."""
+        fmt = target_format.lower().lstrip(".")
+        if fmt not in ALLOWED_OUTPUT_EXTENSIONS or fmt == "zip":
+            raise ValidationError(f"Unsupported conversion format: {target_format}")
+        if start_seconds is not None and end_seconds is not None:
+            if end_seconds <= start_seconds:
+                raise ValidationError("Trim end time must be greater than start time.")
+            if (end_seconds - start_seconds) > self.settings.max_clip_seconds:
+                raise ValidationError("Requested trim range exceeds maximum allowed duration.")
+        if target_size_mb is not None and (
+            target_size_mb < 1 or target_size_mb > self.settings.max_filesize_mb
+        ):
+            raise ValidationError("Requested target size exceeds allowed file size bounds.")
+
+        forced_demuxer = validate_magic_and_scan_polyglot(
+            input_path,
+            expected_ext=input_ext,
+            max_bytes=max(self.settings.upload_max_bytes, self.settings.max_filesize_bytes),
+        )
+        ffmpeg_bin, ffprobe_bin = resolve_ffmpeg_binaries(self.settings.ffmpeg_path)
+        probed = probe_media_safely(
+            input_path,
+            forced_format=forced_demuxer,
+            ffprobe_bin=ffprobe_bin,
+            max_duration_seconds=self.settings.max_duration_seconds,
+            max_width=self.settings.max_resolution_width,
+            max_height=self.settings.max_resolution_height,
+            max_filesize_bytes=max(
+                self.settings.upload_max_bytes, self.settings.max_filesize_bytes
+            ),
+            memory_mb=min(512, self.settings.subprocess_memory_mb),
+        )
+        if fmt in ALLOWED_SUBTITLE_FORMATS and probed.subtitle_count <= 0:
+            raise ValidationError("No subtitle stream was found in the media file.")
+        if (
+            fmt in ALLOWED_VIDEO_FORMATS or fmt in ALLOWED_THUMBNAIL_FORMATS
+        ) and not probed.has_video:
+            raise ValidationError("Video conversion requires a video stream in the source media.")
+        if fmt in ALLOWED_AUDIO_FORMATS and not probed.has_audio:
+            raise ValidationError("Audio extraction requires an audio stream in the source media.")
+
+        if progress_callback is not None:
+            progress_callback(10, 100, "converting")
+
+        with tempfile.TemporaryDirectory(prefix="clipsave_conv_") as tmp_dir_str:
+            tmp_dir = Path(tmp_dir_str)
+            tmp_out = tmp_dir / f"output.{fmt}"
+            cmd = build_safe_ffmpeg_command(
+                ffmpeg_bin=ffmpeg_bin,
+                input_path=input_path,
+                forced_input_format=forced_demuxer,
+                output_path=tmp_out,
+                target_format=fmt,
+                max_filesize_bytes=self.settings.max_filesize_bytes,
+                max_duration_seconds=self.settings.max_clip_seconds
+                if (start_seconds is not None or end_seconds is not None)
+                else self.settings.max_duration_seconds,
+                bitrate_kbps=bitrate,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+                target_size_mb=target_size_mb,
+                probed_duration=probed.duration,
+                thumbnail_time_seconds=thumbnail_time_seconds,
+            )
+
+            eff_timeout = timeout_seconds or self.settings.job_timeout_seconds
+            popen_kwargs: dict[str, Any] = {
+                "stdin": subprocess.DEVNULL,
+                "stdout": subprocess.PIPE,
+                "stderr": subprocess.PIPE,
+                "text": True,
+                "shell": False,
+            }
+            if os.name != "nt":
+                popen_kwargs["start_new_session"] = True
+
+            # Fixed binary + allowlisted argument list with shell=False.
+            proc = subprocess.Popen(cmd, **popen_kwargs)  # noqa: S603  # nosec B603
+            try:
+                _, _stderr_data = proc.communicate(timeout=eff_timeout)
+            except subprocess.TimeoutExpired as exc:
+                _kill_process_tree(proc)
+                proc.communicate()
+                raise JobTimeoutError(
+                    f"Conversion exceeded wall-clock timeout ({eff_timeout}s) and was killed."
+                ) from exc
+
+            if proc.returncode != 0 or not tmp_out.exists():
+                raise ExtractionError("Media conversion failed during ffmpeg processing.")
+
+            verify_output_file(
+                tmp_out,
+                expected_extensions={fmt},
+                max_bytes=self.settings.max_filesize_bytes,
+            )
+            safe_dest = _unique_destination(resolve_safe_output_path(output_dir, title, fmt))
+            shutil.move(str(tmp_out), str(safe_dest))
+            verify_output_file(
+                safe_dest,
+                expected_extensions={fmt},
+                max_bytes=self.settings.max_filesize_bytes,
+            )
+
+        if progress_callback is not None:
+            progress_callback(100, 100, "finished")
+        return DownloadResult(
+            platform=platform,
+            title=title,
+            output_path=safe_dest,
+            size_bytes=safe_dest.stat().st_size,
+        )
+
+    def _download_raw_for_conversion(
+        self,
+        url: str,
+        *,
+        quality: str = "best",
+        audio_only: bool = False,
+        progress_callback: ProgressCallback | None = None,
+        tmp_dir: Path,
+    ) -> tuple[str, str, Path, str]:
+        """Download source media into a temporary staging folder for subsequent conversion."""
+        safe_url = self._validate_and_reverify(url)
+        platform = detect_platform(safe_url)
+        opts = self._base_ydl_opts()
+        opts["format"] = (
+            "bestaudio/best"
+            if audio_only
+            else _quality_format_selector(quality if quality in ALLOWED_VIDEO_QUALITIES else "best")
+        )
+        opts["outtmpl"] = str(tmp_dir / "%(id)s.%(ext)s")
+        if progress_callback is not None:
+            opts["progress_hooks"] = [
+                lambda d: progress_callback(
+                    int(d["downloaded_bytes"])
+                    if isinstance(d.get("downloaded_bytes"), (int, float))
+                    else None,
+                    int(d.get("total_bytes") or d.get("total_bytes_estimate") or 0) or None,
+                    str(d.get("status", "")),
+                )
+            ]
+
+        try:
+            with self._ydl_factory(opts) as ydl:
+                info = ydl.extract_info(safe_url, download=True)
+        except ClipSaveError:
+            raise
+        except Exception as exc:
+            raise _classify_ytdlp_error(exc) from exc
+
+        if not isinstance(info, dict):
+            raise ExtractionError("Download did not return media metadata.")
+        files = [
+            p for p in tmp_dir.iterdir() if p.is_file() and not p.name.endswith((".part", ".ytdl"))
+        ]
+        if not files:
+            raise ExtractionError("Source download produced no media file.")
+        src = max(files, key=lambda p: p.stat().st_size)
+        src_ext = src.suffix.lower().lstrip(".")
+        if src_ext not in EXT_TO_FORCED_DEMUXER:
+            raise ValidationError(f"Downloaded container .{src_ext} is not in allowlist.")
+        title = str(info.get("title") or "clipsave_media")
+        return platform, title, src, src_ext
+
+    def run_url_conversion(
+        self,
+        *,
+        url: str,
+        target_format: str,
+        output_dir: Path,
+        quality: str = "best",
+        bitrate: str = "192",
+        start_seconds: float | None = None,
+        end_seconds: float | None = None,
+        target_size_mb: int | None = None,
+        thumbnail_time_seconds: float = 1.0,
+        progress_callback: ProgressCallback | None = None,
+        timeout_seconds: int | None = None,
+    ) -> DownloadResult:
+        """Download a public URL and convert/trim/compress/extract it cleanly."""
+        fmt = target_format.lower().lstrip(".")
+        with tempfile.TemporaryDirectory(prefix="clipsave_stage_") as stage_dir_str:
+            stage_dir = Path(stage_dir_str)
+            platform, title, src, src_ext = self._download_raw_for_conversion(
+                url,
+                quality=quality,
+                audio_only=(fmt in ALLOWED_AUDIO_FORMATS),
+                progress_callback=progress_callback,
+                tmp_dir=stage_dir,
+            )
+            return self.convert_local_file(
+                input_path=src,
+                input_ext=src_ext,
+                target_format=fmt,
+                output_dir=output_dir,
+                title=title,
+                platform=platform,
+                bitrate=bitrate,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+                target_size_mb=target_size_mb,
+                thumbnail_time_seconds=thumbnail_time_seconds,
+                progress_callback=progress_callback,
+                timeout_seconds=timeout_seconds,
+            )
+
+    def run_batch_zip(
+        self,
+        *,
+        urls: list[str],
+        output_dir: Path,
+        mode: str = "video",
+        target_format: str = "mp4",
+        quality: str = "720",
+        bitrate: str = "192",
+        progress_callback: ProgressCallback | None = None,
+    ) -> DownloadResult:
+        """Download multiple validated URLs and bundle them into a zip-slip-safe archive."""
+        if not urls or len(urls) > self.settings.batch_max_items:
+            raise ValidationError(
+                f"Batch URL count must be between 1 and {self.settings.batch_max_items}."
+            )
+        fmt = target_format.lower().lstrip(".")
+        collected: list[tuple[str, Path]] = []
+        cumulative_bytes = 0
+        with tempfile.TemporaryDirectory(prefix="clipsave_batch_") as stage_dir_str:
+            stage_dir = Path(stage_dir_str)
+            for idx, item_url in enumerate(urls, start=1):
+                if progress_callback is not None:
+                    progress_callback(idx - 1, len(urls), "downloading")
+                if mode == "audio" or fmt in ALLOWED_AUDIO_FORMATS:
+                    res = self.extract_audio(
+                        item_url,
+                        audio_format=fmt if fmt in ALLOWED_AUDIO_FORMATS else "mp3",
+                        bitrate=bitrate,
+                        output_dir=stage_dir,
+                    )
+                else:
+                    res = self.download_video(
+                        item_url,
+                        quality=quality,
+                        output_dir=stage_dir,
+                    )
+                cumulative_bytes += res.size_bytes
+                if cumulative_bytes > self.settings.max_filesize_bytes:
+                    raise ValidationError(
+                        "Batch combined media size exceeds maximum allowed limit."
+                    )
+                collected.append((res.title or f"item_{idx}", res.output_path))
+
+            dest_zip = resolve_safe_output_path(output_dir, "clipsave_batch", "zip")
+            package_safe_zip(
+                collected,
+                dest_zip,
+                max_items=self.settings.batch_max_items,
+                max_total_bytes=self.settings.max_filesize_bytes,
+            )
+        if progress_callback is not None:
+            progress_callback(len(urls), len(urls), "finished")
+        return DownloadResult(
+            platform="Batch Archive",
+            title="clipsave_batch",
+            output_path=dest_zip,
+            size_bytes=dest_zip.stat().st_size,
+        )
+
     def run_isolated_job(
         self,
         *,
         mode: str,
-        url: str,
+        url: str = "",
         output_dir: Path,
         quality: str = "best",
         audio_format: str = "mp3",
         bitrate: str = "192",
+        target_format: str | None = None,
+        start_seconds: float | None = None,
+        end_seconds: float | None = None,
+        target_size_mb: int | None = None,
+        thumbnail_time_seconds: float = 1.0,
+        input_path: str | None = None,
+        input_ext: str | None = None,
+        batch_urls: list[str] | None = None,
+        title: str | None = None,
         progress_callback: ProgressCallback | None = None,
         timeout_seconds: int | None = None,
     ) -> DownloadResult:
         """Run a download/convert job in a dedicated subprocess with a hard wall-clock kill."""
-        safe_url = self._validate_and_reverify(url)
+        safe_url = ""
+        validated_batch: list[str] = []
+        if mode == "upload_convert":
+            if not input_path or not input_ext:
+                raise ValidationError("Upload conversion requires input file metadata.")
+        elif mode == "batch":
+            candidate_urls = batch_urls or ([url] if url else [])
+            if not candidate_urls or len(candidate_urls) > self.settings.batch_max_items:
+                raise ValidationError(
+                    f"Batch URL count must be between 1 and {self.settings.batch_max_items}."
+                )
+            validated_batch = [self._validate_and_reverify(u) for u in candidate_urls]
+            safe_url = validated_batch[0]
+        else:
+            safe_url = self._validate_and_reverify(url)
+
         effective_timeout = timeout_seconds or self.settings.job_timeout_seconds
 
         payload = {
@@ -615,6 +934,15 @@ class MediaEngine:
             "quality": quality,
             "audio_format": audio_format,
             "bitrate": bitrate,
+            "target_format": target_format,
+            "start_seconds": start_seconds,
+            "end_seconds": end_seconds,
+            "target_size_mb": target_size_mb,
+            "thumbnail_time_seconds": thumbnail_time_seconds,
+            "input_path": input_path,
+            "input_ext": input_ext,
+            "batch_urls": validated_batch,
+            "title": title,
             "server_mode": self.settings.server_mode,
             "process_role": self.settings.process_role,
             "job_timeout_seconds": effective_timeout,
@@ -684,10 +1012,19 @@ class MediaEngine:
             raise exc_cls(err_msg)
 
         out_path = Path(str(result_data["output_path"]))
-        expected_ext = "mp4" if mode == "video" else audio_format
+        expected_ext = str(
+            target_format
+            or (
+                "zip"
+                if mode == "batch"
+                else ("mp4" if mode in {"video", "compress"} else audio_format)
+            )
+        ).lower()
         verify_output_file(
             out_path,
-            expected_extensions={expected_ext},
+            expected_extensions={expected_ext}
+            if expected_ext in ALLOWED_OUTPUT_EXTENSIONS
+            else ALLOWED_OUTPUT_EXTENSIONS,
             max_bytes=self.settings.max_filesize_bytes,
         )
         return DownloadResult(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class JobType(StrEnum):
@@ -12,6 +12,11 @@ class JobType(StrEnum):
 
     video = "video"
     audio = "audio"
+    compress = "compress"
+    subtitle = "subtitle"
+    thumbnail = "thumbnail"
+    batch = "batch"
+    upload_convert = "upload_convert"
 
 
 class VideoQuality(StrEnum):
@@ -29,6 +34,7 @@ class AudioFormat(StrEnum):
     mp3 = "mp3"
     m4a = "m4a"
     wav = "wav"
+    ogg = "ogg"
 
 
 class AudioBitrate(StrEnum):
@@ -37,6 +43,23 @@ class AudioBitrate(StrEnum):
     b128 = "128"
     b192 = "192"
     b320 = "320"
+
+
+class UploadTargetFormat(StrEnum):
+    """Allowlisted conversion output formats for uploaded media."""
+
+    mp4 = "mp4"
+    webm = "webm"
+    mkv = "mkv"
+    gif = "gif"
+    mp3 = "mp3"
+    m4a = "m4a"
+    wav = "wav"
+    ogg = "ogg"
+    srt = "srt"
+    vtt = "vtt"
+    jpg = "jpg"
+    png = "png"
 
 
 class InfoRequest(BaseModel):
@@ -78,12 +101,64 @@ class JobCreateRequest(BaseModel):
 
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
-    url: str = Field(min_length=1, max_length=2048)
+    url: str = Field(default="", max_length=2048)
     type: JobType
     quality: VideoQuality = VideoQuality.best
     format: AudioFormat = AudioFormat.mp3
     bitrate: AudioBitrate = AudioBitrate.b192
+    target_format: UploadTargetFormat | None = None
+    start_seconds: float | None = Field(default=None, ge=0.0, le=3600.0)
+    end_seconds: float | None = Field(default=None, gt=0.0, le=3600.0)
+    target_size_mb: int | None = Field(default=None, ge=1, le=500)
+    thumbnail_time_seconds: float = Field(default=1.0, ge=0.0, le=3600.0)
+    batch_urls: list[str] | None = Field(default=None, max_length=10)
     turnstile_token: str | None = Field(default=None, max_length=4096)
+
+    @model_validator(mode="after")
+    def _validate_mode_and_ranges(self) -> JobCreateRequest:
+        if self.type == JobType.upload_convert:
+            raise ValueError("Use POST /api/uploads for local file conversion.")
+        if (
+            self.start_seconds is not None
+            and self.end_seconds is not None
+            and self.end_seconds <= self.start_seconds
+        ):
+            raise ValueError("end_seconds must be strictly greater than start_seconds.")
+
+        if self.type == JobType.batch:
+            cleaned_batch = [u.strip() for u in (self.batch_urls or []) if u.strip()]
+            if not cleaned_batch and not self.url:
+                raise ValueError("Batch jobs require url or non-empty batch_urls.")
+            self.batch_urls = cleaned_batch
+        elif not self.url:
+            raise ValueError("url is required for this job type.")
+
+        if self.type == JobType.compress and self.target_size_mb is None:
+            raise ValueError("target_size_mb is required for compress jobs.")
+
+        if self.target_format is not None:
+            fmt = self.target_format.value
+            if self.type == JobType.video and fmt not in {"mp4", "webm", "mkv", "gif"}:
+                raise ValueError("Invalid video target_format.")
+            if self.type == JobType.audio and fmt not in {"mp3", "m4a", "wav", "ogg"}:
+                raise ValueError("Invalid audio target_format.")
+            if self.type == JobType.compress and fmt not in {"mp4", "webm", "mkv"}:
+                raise ValueError("Invalid compression target_format.")
+            if self.type == JobType.subtitle and fmt not in {"srt", "vtt"}:
+                raise ValueError("Invalid subtitle target_format.")
+            if self.type == JobType.thumbnail and fmt not in {"jpg", "png"}:
+                raise ValueError("Invalid thumbnail target_format.")
+            if self.type == JobType.batch and fmt not in {
+                "mp4",
+                "webm",
+                "mkv",
+                "mp3",
+                "m4a",
+                "wav",
+                "ogg",
+            }:
+                raise ValueError("Invalid batch target_format.")
+        return self
 
 
 class JobCreateResponse(BaseModel):

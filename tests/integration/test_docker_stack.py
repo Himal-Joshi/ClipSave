@@ -427,3 +427,158 @@ print("REDIS_TTLS_OK")
             assert "XFF_SPOOF_IGNORED_OK" in proc.stdout
         finally:
             _compose_exec("api", ["python", "-c", cleanup], check=True)
+
+    def test_egress_proxy_restricts_ports_to_80_and_443_only(self) -> None:
+        script = """
+import os, httpx
+proxy = os.environ["CLIPSAVE_EGRESS_PROXY_URL"]
+with httpx.Client(proxy=proxy, timeout=8.0) as client:
+    for blocked in (
+        "http://example.com:8080/",
+        "https://example.com:8443/",
+        "http://example.com:22/",
+        "https://example.com:25/",
+    ):
+        try:
+            r = client.get(blocked)
+            assert r.status_code in (403, 502), f"{blocked} unexpectedly allowed: {r.status_code}"
+        except httpx.HTTPError:
+            pass
+print("PORT_ALLOWLIST_80_443_OK")
+"""
+        proc = _compose_exec("worker", ["python", "-c", script], check=True)
+        assert "PORT_ALLOWLIST_80_443_OK" in proc.stdout
+
+    def test_offline_worker_has_no_network_and_processes_upload(self) -> None:
+        # 1. Prove worker-offline cannot reach egress-proxy, external internet, metadata, or API
+        iso_script = """
+import socket
+for target in (
+    ("egress-proxy", 4750),
+    ("1.1.1.1", 443),
+    ("169.254.169.254", 80),
+    ("127.0.0.1", 8000),
+):
+    s = socket.socket()
+    s.settimeout(2)
+    try:
+        s.connect(target)
+        raise AssertionError(f"worker-offline reached disallowed target {target}")
+    except OSError:
+        pass
+    finally:
+        s.close()
+print("OFFLINE_WORKER_ISOLATED_OK")
+"""
+        proc = _compose_exec("worker-offline", ["python", "-c", iso_script], check=True)
+        assert "OFFLINE_WORKER_ISOLATED_OK" in proc.stdout
+
+        # 2. Prove live /usr/bin/ffprobe + magic validation in worker-offline rejects bad files
+        mal_script = """
+import tempfile
+from pathlib import Path
+from clipsave.exceptions import ValidationError
+from clipsave.media_safety import probe_media_safely, validate_magic_and_scan_polyglot
+
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d)
+    f1 = p / "evil.mp4"
+    f1.write_text("#EXTM3U\\nfile:///etc/passwd\\n")
+    for fn in (
+        lambda: validate_magic_and_scan_polyglot(f1, expected_ext="mp4", max_bytes=10_000_000),
+        lambda: probe_media_safely(
+            f1,
+            forced_format="mov,mp4,m4a,3gp,3g2,mj2",
+            ffprobe_bin="/usr/bin/ffprobe",
+            max_duration_seconds=300,
+            max_width=3840,
+            max_height=2160,
+            max_filesize_bytes=10_000_000,
+        ),
+    ):
+        try:
+            fn()
+            raise AssertionError("Expected ValidationError for m3u8")
+        except ValidationError:
+            pass
+print("MALICIOUS_PROBE_OK")
+"""
+        mal_proc = _compose_exec("worker-offline", ["python", "-c", mal_script], check=True)
+        assert "MALICIOUS_PROBE_OK" in mal_proc.stdout
+
+        # 3. E2E POST /api/uploads -> worker-offline MP3 extraction -> download & cleanup
+        docker_bin = shutil.which("docker") or "docker"
+        gen = subprocess.run(  # noqa: S603  # nosec B603
+            [
+                docker_bin,
+                "compose",
+                "exec",
+                "-T",
+                "worker-offline",
+                "/usr/bin/ffmpeg",
+                "-v",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=duration=1:size=160x120:rate=10",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=440:duration=1",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                "aac",
+                "-movflags",
+                "frag_keyframe+empty_moov",
+                "-f",
+                "mp4",
+                "pipe:1",
+            ],
+            capture_output=True,
+            timeout=30,
+            shell=False,
+            check=True,
+        )
+        mp4_bytes = gen.stdout
+        assert len(mp4_bytes) > 1000
+
+        cleanup = (
+            "import redis, os; "
+            "r = redis.Redis.from_url(os.environ['CLIPSAVE_REDIS_URL']); "
+            "[r.delete(k) for k in r.scan_iter('clipsave:rl:*')]"
+        )
+        _compose_exec("api", ["python", "-c", cleanup], check=True)
+        try:
+            up_resp = httpx.post(
+                "http://127.0.0.1:8000/api/uploads",
+                files={"file": ("sample.mp4", mp4_bytes, "video/mp4")},
+                data={
+                    "target_format": "mp3",
+                    "bitrate": "128",
+                    "turnstile_token": "XXXX.DUMMY.TOKEN.XXXX",
+                },
+                timeout=20.0,
+            )
+            assert up_resp.status_code == 202, up_resp.text
+            job_id = up_resp.json()["job_id"]
+
+            dl_url = None
+            for _ in range(30):
+                st = httpx.get(f"http://127.0.0.1:8000/api/jobs/{job_id}", timeout=5.0).json()
+                if st["status"] == "done":
+                    dl_url = st["download_url"]
+                    break
+                assert st["status"] != "failed", f"Upload job failed: {st}"
+                time.sleep(0.5)
+            assert dl_url, "Upload conversion job did not complete in time"
+
+            dl_resp = httpx.get(f"http://127.0.0.1:8000{dl_url}", timeout=10.0)
+            assert dl_resp.status_code == 200
+            assert dl_resp.content.startswith(b"ID3") or len(dl_resp.content) > 500
+        finally:
+            _compose_exec("api", ["python", "-c", cleanup], check=True)

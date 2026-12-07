@@ -10,7 +10,7 @@ from typing import Any
 
 from clipsave.config import Settings
 from clipsave.engine import MediaEngine
-from clipsave.exceptions import ClipSaveError
+from clipsave.exceptions import ClipSaveError, SecurityError
 
 
 def _apply_posix_rlimits(memory_mb: int, max_filesize_mb: int) -> None:
@@ -25,6 +25,7 @@ def _apply_posix_rlimits(memory_mb: int, max_filesize_mb: int) -> None:
     for limit_name, cap in (
         ("RLIMIT_AS", mem_bytes),
         ("RLIMIT_FSIZE", fsize_bytes),
+        ("RLIMIT_CPU", 300),
         ("RLIMIT_NOFILE", 256),
     ):
         attr = getattr(resource, limit_name, None)
@@ -72,8 +73,82 @@ def main() -> int:
 
     try:
         mode = str(payload["mode"])
-        url = str(payload["url"])
-        if mode == "video":
+        url = str(payload.get("url") or "")
+        if settings.process_role == "worker-offline" and mode != "upload_convert":
+            raise SecurityError("Offline conversion worker rejects outbound URL jobs.")
+
+        target_format = payload.get("target_format")
+        start_seconds = payload.get("start_seconds")
+        end_seconds = payload.get("end_seconds")
+        target_size_mb = payload.get("target_size_mb")
+        thumb_time = float(payload.get("thumbnail_time_seconds") or 1.0)
+        needs_ffmpeg_convert = bool(
+            start_seconds is not None
+            or end_seconds is not None
+            or target_size_mb is not None
+            or (target_format and str(target_format).lower() not in {"mp4", "mp3", "m4a", "wav"})
+        )
+
+        if mode == "upload_convert":
+            result = engine.convert_local_file(
+                input_path=Path(str(payload["input_path"])),
+                input_ext=str(payload["input_ext"]),
+                target_format=str(target_format or payload.get("audio_format") or "mp4"),
+                output_dir=output_dir,
+                title=str(payload.get("title") or "clipsave_upload"),
+                bitrate=str(payload.get("bitrate") or "192"),
+                start_seconds=float(start_seconds) if start_seconds is not None else None,
+                end_seconds=float(end_seconds) if end_seconds is not None else None,
+                target_size_mb=int(target_size_mb) if target_size_mb is not None else None,
+                thumbnail_time_seconds=thumb_time,
+                progress_callback=_on_progress,
+                timeout_seconds=settings.job_timeout_seconds,
+            )
+        elif mode == "batch":
+            result = engine.run_batch_zip(
+                urls=[str(u) for u in (payload.get("batch_urls") or [])],
+                output_dir=output_dir,
+                mode=(
+                    "audio"
+                    if str(target_format or "").lower() in {"mp3", "m4a", "wav", "ogg"}
+                    else "video"
+                ),
+                target_format=str(target_format or "mp4"),
+                quality=str(payload.get("quality") or "720"),
+                bitrate=str(payload.get("bitrate") or "192"),
+                progress_callback=_on_progress,
+            )
+        elif mode in {"compress", "subtitle", "thumbnail"} or (
+            mode in {"video", "audio"} and needs_ffmpeg_convert
+        ):
+            eff_fmt = str(
+                target_format
+                or (
+                    "mp4"
+                    if mode == "compress"
+                    else (
+                        "srt"
+                        if mode == "subtitle"
+                        else "jpg"
+                        if mode == "thumbnail"
+                        else payload.get("audio_format") or "mp4"
+                    )
+                )
+            )
+            result = engine.run_url_conversion(
+                url=url,
+                target_format=eff_fmt,
+                output_dir=output_dir,
+                quality=str(payload.get("quality") or "best"),
+                bitrate=str(payload.get("bitrate") or "192"),
+                start_seconds=float(start_seconds) if start_seconds is not None else None,
+                end_seconds=float(end_seconds) if end_seconds is not None else None,
+                target_size_mb=int(target_size_mb) if target_size_mb is not None else None,
+                thumbnail_time_seconds=thumb_time,
+                progress_callback=_on_progress,
+                timeout_seconds=settings.job_timeout_seconds,
+            )
+        elif mode == "video":
             result = engine.download_video(
                 url, quality=str(payload["quality"]), progress_callback=_on_progress
             )

@@ -79,12 +79,17 @@ def main() -> int:
     )
     cleanup_thread.start()
 
+    active_queue_name = (
+        settings.rq_convert_queue_name
+        if settings.process_role == "worker-offline"
+        else settings.rq_queue_name
+    )
     concurrency = max(1, settings.worker_concurrency)
     if concurrency == 1:
         try:
             _run_rq_worker(
                 settings.redis_url,
-                settings.rq_queue_name,
+                active_queue_name,
                 settings.log_level,
                 settings.log_format,
             )
@@ -98,7 +103,7 @@ def main() -> int:
             target=_run_rq_worker,
             args=(
                 settings.redis_url,
-                settings.rq_queue_name,
+                active_queue_name,
                 settings.log_level,
                 settings.log_format,
             ),

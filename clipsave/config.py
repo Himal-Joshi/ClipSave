@@ -122,17 +122,27 @@ class Settings:
     log_format: str
     redis_url: str
     rq_queue_name: str
+    rq_convert_queue_name: str
     signing_secret: str
     frontend_origin: str
     download_ttl_seconds: int
     thumbnail_ttl_seconds: int
     thumbnail_max_bytes: int
+    upload_max_mb: int
+    max_clip_seconds: int
+    max_resolution_width: int
+    max_resolution_height: int
+    batch_max_items: int
     rate_limit_window_seconds: int
     rate_limit_max_requests: int
     info_rate_limit_window_seconds: int
     info_rate_limit_max_requests: int
     jobs_rate_limit_window_seconds: int
     jobs_rate_limit_max_requests: int
+    upload_rate_limit_window_seconds: int
+    upload_rate_limit_max_requests: int
+    download_rate_limit_window_seconds: int
+    download_rate_limit_max_requests: int
     max_queued_jobs: int
     worker_concurrency: int
     job_max_retries: int
@@ -151,6 +161,10 @@ class Settings:
     @property
     def max_filesize_bytes(self) -> int:
         return self.max_filesize_mb * 1024 * 1024
+
+    @property
+    def upload_max_bytes(self) -> int:
+        return self.upload_max_mb * 1024 * 1024
 
     @property
     def disk_cap_bytes(self) -> int:
@@ -181,8 +195,10 @@ class Settings:
         process_role = (
             os.getenv("CLIPSAVE_PROCESS_ROLE", default_role).strip().lower() or default_role
         )
-        if process_role not in {"cli", "api", "worker"}:
-            raise ValueError("CLIPSAVE_PROCESS_ROLE must be one of: cli, api, worker.")
+        if process_role not in {"cli", "api", "worker", "worker-offline"}:
+            raise ValueError(
+                "CLIPSAVE_PROCESS_ROLE must be one of: cli, api, worker, worker-offline."
+            )
 
         raw_dir = os.getenv("CLIPSAVE_DOWNLOAD_DIR", "./downloads").strip() or "./downloads"
         raw_job_dir = (
@@ -252,7 +268,13 @@ class Settings:
                     f"In {env_name} (CLIPSAVE_ENV={env_name}), CLIPSAVE_REDIS_URL must include "
                     "authentication credentials."
                 )
-            if not egress_proxy_url:
+            if process_role == "worker-offline":
+                if egress_proxy_url is not None:
+                    raise ValueError(
+                        "Offline conversion worker (worker-offline) must NOT have "
+                        "CLIPSAVE_EGRESS_PROXY_URL configured."
+                    )
+            elif not egress_proxy_url:
                 raise ValueError(
                     f"In {env_name} (CLIPSAVE_ENV={env_name}), CLIPSAVE_EGRESS_PROXY_URL must "
                     "be set so workers cannot bypass SSRF egress filtering."
@@ -298,11 +320,20 @@ class Settings:
             log_format=log_format,
             redis_url=redis_url,
             rq_queue_name=os.getenv("CLIPSAVE_RQ_QUEUE_NAME", "clipsave").strip() or "clipsave",
+            rq_convert_queue_name=(
+                os.getenv("CLIPSAVE_RQ_CONVERT_QUEUE_NAME", "clipsave-convert").strip()
+                or "clipsave-convert"
+            ),
             signing_secret=signing_secret,
             frontend_origin=frontend_origin,
             download_ttl_seconds=_int_env("CLIPSAVE_DOWNLOAD_TTL_SECONDS", 1800, minimum=30),
             thumbnail_ttl_seconds=_int_env("CLIPSAVE_THUMBNAIL_TTL_SECONDS", 900, minimum=30),
             thumbnail_max_bytes=_int_env("CLIPSAVE_THUMBNAIL_MAX_BYTES", 5_242_880, minimum=1024),
+            upload_max_mb=_int_env("CLIPSAVE_UPLOAD_MAX_MB", 100, minimum=1),
+            max_clip_seconds=_int_env("CLIPSAVE_MAX_CLIP_SECONDS", 1800, minimum=10),
+            max_resolution_width=_int_env("CLIPSAVE_MAX_RESOLUTION_WIDTH", 3840, minimum=320),
+            max_resolution_height=_int_env("CLIPSAVE_MAX_RESOLUTION_HEIGHT", 2160, minimum=240),
+            batch_max_items=_int_env("CLIPSAVE_BATCH_MAX_ITEMS", 10, minimum=1),
             rate_limit_window_seconds=base_rl_window,
             rate_limit_max_requests=base_rl_max,
             info_rate_limit_window_seconds=_int_env(
@@ -316,6 +347,18 @@ class Settings:
             ),
             jobs_rate_limit_max_requests=_int_env(
                 "CLIPSAVE_JOBS_RATE_LIMIT_MAX_REQUESTS", jobs_default_max, minimum=1
+            ),
+            upload_rate_limit_window_seconds=_int_env(
+                "CLIPSAVE_UPLOAD_RATE_LIMIT_WINDOW_SECONDS", jobs_default_window, minimum=1
+            ),
+            upload_rate_limit_max_requests=_int_env(
+                "CLIPSAVE_UPLOAD_RATE_LIMIT_MAX_REQUESTS", jobs_default_max, minimum=1
+            ),
+            download_rate_limit_window_seconds=_int_env(
+                "CLIPSAVE_DOWNLOAD_RATE_LIMIT_WINDOW_SECONDS", 60, minimum=1
+            ),
+            download_rate_limit_max_requests=_int_env(
+                "CLIPSAVE_DOWNLOAD_RATE_LIMIT_MAX_REQUESTS", 30, minimum=1
             ),
             max_queued_jobs=_int_env("CLIPSAVE_MAX_QUEUED_JOBS", 25, minimum=1),
             worker_concurrency=_int_env("CLIPSAVE_WORKER_CONCURRENCY", 2, minimum=1),

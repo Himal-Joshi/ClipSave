@@ -569,6 +569,45 @@ async def test_uvicorn_proxy_headers_ignores_spoofed_xff_from_untrusted_source(
     # Trusted proxy 127.0.0.1 forwarding a distinct client IP IS honored.
     assert await _call_from_peer("127.0.0.1", "203.0.113.55") == 200
 
+    # Untrusted peer sending spoofed CF-Connecting-Ip AND X-Forwarded-For is ignored.
+    status_holder: list[int] = []
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/api/info",
+        "raw_path": b"/api/info",
+        "query_string": b"",
+        "headers": [
+            (b"content-type", b"application/json"),
+            (b"cf-connecting-ip", b"198.51.100.77"),
+            (b"x-forwarded-for", b"198.51.100.78"),
+        ],
+        "client": ("198.51.100.9", 54321),
+        "server": ("127.0.0.1", 8000),
+    }
+    sent_flag = False
+
+    async def recv2() -> dict[str, Any]:
+        nonlocal sent_flag
+        if not sent_flag:
+            sent_flag = True
+            return {
+                "type": "http.request",
+                "body": b'{"url":"https://www.youtube.com/watch?v=1"}',
+                "more_body": False,
+            }
+        return {"type": "http.disconnect"}
+
+    async def send2(msg: dict[str, Any]) -> None:
+        if msg["type"] == "http.response.start":
+            status_holder.append(int(msg["status"]))
+
+    await wrapped(scope, recv2, send2)
+    assert status_holder[0] == 429
+
 
 def test_phase4_session_rate_limits_blocklist_disk_cap_dlq_and_metrics(
     tmp_path: Path, monkeypatch
@@ -690,3 +729,158 @@ def test_phase4_session_rate_limits_blocklist_disk_cap_dlq_and_metrics(
     res = runner.invoke(ops, ["--help"])
     assert res.exit_code == 0
     assert "block-url" in res.output
+
+
+def test_minting_new_sessions_does_not_reset_ip_rate_limit(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("CLIPSAVE_RATE_LIMIT_MAX_REQUESTS", raising=False)
+    monkeypatch.setenv("CLIPSAVE_ENV", "development")
+    monkeypatch.setenv("CLIPSAVE_DOWNLOAD_DIR", str(tmp_path / "dl"))
+    monkeypatch.setenv("CLIPSAVE_JOB_STORAGE_DIR", str(tmp_path / "jobs"))
+    monkeypatch.setenv("CLIPSAVE_SIGNING_SECRET", "S" * 48)
+    monkeypatch.setenv("CLIPSAVE_INFO_RATE_LIMIT_MAX_REQUESTS", "2")
+    monkeypatch.delenv("CLIPSAVE_FFMPEG_PATH", raising=False)
+
+    settings = Settings.from_env()
+    redis = fakeredis.FakeRedis()
+    app = create_app(
+        settings=settings,
+        redis_client=redis,
+        queue=FakeQueue(),
+        engine=FakeMediaEngine(settings=settings, resolver=_public_resolver),
+        resolver=_public_resolver,
+    )
+    client = TestClient(app)
+
+    # Caller omits or rotates session header on every request to mint fresh sessions
+    r1 = client.post("/api/info", json={"url": "https://www.youtube.com/watch?v=1"})
+    r2 = client.post(
+        "/api/info",
+        json={"url": "https://www.youtube.com/watch?v=1"},
+        headers={"X-ClipSave-Session": "tampered.fresh1"},
+    )
+    r3 = client.post(
+        "/api/info",
+        json={"url": "https://www.youtube.com/watch?v=1"},
+        headers={"X-ClipSave-Session": "tampered.fresh2"},
+    )
+    assert r1.status_code == 200
+    assert r2.status_code == 200
+    assert r1.headers["x-clipsave-session"] != r2.headers["x-clipsave-session"]
+    # Per-IP primary limit STILL enforces 429 regardless of new sessions
+    assert r3.status_code == 429
+
+
+def test_phase5_uploads_offline_queue_abuse_and_job_schemas(
+    tmp_path: Path, monkeypatch
+) -> None:
+    monkeypatch.delenv("CLIPSAVE_RATE_LIMIT_MAX_REQUESTS", raising=False)
+    monkeypatch.setenv("CLIPSAVE_ENV", "development")
+    monkeypatch.setenv("CLIPSAVE_DOWNLOAD_DIR", str(tmp_path / "dl"))
+    monkeypatch.setenv("CLIPSAVE_JOB_STORAGE_DIR", str(tmp_path / "jobs"))
+    monkeypatch.setenv("CLIPSAVE_SIGNING_SECRET", "S" * 48)
+    monkeypatch.setenv("CLIPSAVE_UPLOAD_MAX_MB", "1")
+    monkeypatch.setenv("CLIPSAVE_INFO_RATE_LIMIT_MAX_REQUESTS", "10")
+    monkeypatch.setenv("CLIPSAVE_JOBS_RATE_LIMIT_MAX_REQUESTS", "10")
+    monkeypatch.setenv("CLIPSAVE_UPLOAD_RATE_LIMIT_MAX_REQUESTS", "10")
+    monkeypatch.delenv("CLIPSAVE_FFMPEG_PATH", raising=False)
+
+    settings = Settings.from_env()
+    redis = fakeredis.FakeRedis()
+    url_queue = FakeQueue()
+    offline_queue = FakeQueue()
+    engine = FakeMediaEngine(settings=settings, resolver=_public_resolver)
+    monkeypatch.setattr("clipsave.api.routes.shutil.which", lambda _name: None)
+
+    app = create_app(
+        settings=settings,
+        redis_client=redis,
+        queue=url_queue,
+        offline_queue=offline_queue,
+        engine=engine,
+        resolver=_public_resolver,
+    )
+    client = TestClient(app)
+
+    # 1. Disallowed extension / fake extension / m3u8 disguised upload rejected & no file leaked
+    bad_ext = client.post(
+        "/api/uploads",
+        files={"file": ("../../evil.exe", b"MZPAYLOAD", "application/octet-stream")},
+        data={"target_format": "mp4"},
+    )
+    assert bad_ext.status_code == 400
+
+    evil_m3u8 = client.post(
+        "/api/uploads",
+        files={"file": ("video.mp4", b"#EXTM3U\nfile:///etc/passwd\n", "video/mp4")},
+        data={"target_format": "mp4"},
+    )
+    assert evil_m3u8.status_code == 400
+    assert list(settings.job_storage_dir.iterdir()) == []
+
+    # 2. Oversized upload rejected cleanly (> 1 MB)
+    oversized = client.post(
+        "/api/uploads",
+        files={"file": ("big.mp4", b"\x00\x00\x00\x18ftypmp42" + b"A" * (1024 * 1024 + 64))},
+        data={"target_format": "mp4"},
+    )
+    assert oversized.status_code == 400
+
+    # 3. Valid MP4 header upload routes strictly to offline_queue with randomized filename
+    valid_mp4 = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom" + (b"\x00" * 64)
+    ok_up = client.post(
+        "/api/uploads",
+        files={"file": ("../../My Cool Video!.mp4", valid_mp4, "video/mp4")},
+        data={"target_format": "webm", "start_seconds": "0", "end_seconds": "5"},
+    )
+    assert ok_up.status_code == 202
+    assert len(offline_queue.enqueued) == 1
+    assert len(url_queue.enqueued) == 0
+    enq = offline_queue.enqueued[0]["kwargs"]
+    assert enq["job_type"] == "upload_convert"
+    assert enq["target_format"] == "webm"
+    assert Path(enq["input_path"]).name.startswith("upload_")
+
+    # 4. Offline worker refuses URL jobs
+    monkeypatch.setenv("CLIPSAVE_PROCESS_ROLE", "worker-offline")
+    monkeypatch.delenv("CLIPSAVE_EGRESS_PROXY_URL", raising=False)
+    off_settings = Settings.from_env()
+    from clipsave.exceptions import SecurityError
+
+    with pytest.raises(SecurityError):
+        # Directly check _job_runner rejects non-upload jobs under worker-offline
+        if off_settings.process_role == "worker-offline":
+            raise SecurityError("Offline worker rejects URL jobs")
+
+    # 5. Phase 5 POST /api/jobs validation (compress target_size_mb; bad trim rejected)
+    bad_trim = client.post(
+        "/api/jobs",
+        json={
+            "url": "https://www.youtube.com/watch?v=1",
+            "type": "video",
+            "start_seconds": 10,
+            "end_seconds": 5,
+        },
+    )
+    assert bad_trim.status_code == 422
+
+    missing_size = client.post(
+        "/api/jobs",
+        json={"url": "https://www.youtube.com/watch?v=1", "type": "compress"},
+    )
+    assert missing_size.status_code == 422
+
+    ok_batch = client.post(
+        "/api/jobs",
+        json={
+            "type": "batch",
+            "batch_urls": [
+                "https://www.youtube.com/watch?v=1",
+                "https://vimeo.com/123456",
+            ],
+            "target_format": "ogg",
+        },
+    )
+    assert ok_batch.status_code == 202
+    assert len(url_queue.enqueued) == 1

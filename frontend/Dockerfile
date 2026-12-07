@@ -20,7 +20,9 @@ WORKDIR /app
 ENV NODE_ENV=production \
     NEXT_TELEMETRY_DISABLED=1
 
-RUN addgroup -S -g 10003 nextjs \
+RUN apk upgrade --no-cache \
+    && rm -rf /usr/local/lib/node_modules/npm /opt/yarn* /usr/local/bin/npm /usr/local/bin/npx \
+    && addgroup -S -g 10003 nextjs \
     && adduser -S -D -H -u 10003 -G nextjs nextjs
 
 COPY --from=builder --chown=nextjs:nextjs /app/package.json /app/next.config.ts ./
@@ -30,4 +32,4 @@ COPY --from=builder --chown=nextjs:nextjs /app/.next ./.next
 USER nextjs
 EXPOSE 3000
 
-CMD ["./node_modules/.bin/next", "start", "-H", "0.0.0.0", "-p", "3000"]
+CMD ["node", "./node_modules/next/dist/bin/next", "start", "-H", "0.0.0.0", "-p", "3000"]

@@ -325,10 +325,15 @@ class MediaEngine:
                 opts,
                 max_url_length=self.settings.max_url_length,
                 resolver=self._resolver,
-                skip_urlopen_ssrf_check=bool(self.settings.egress_proxy_url),
+                skip_urlopen_ssrf_check=(
+                    self.settings.process_role == "worker"
+                    and bool(self.settings.egress_proxy_url)
+                ),
             )
         )
-        self._logger = get_logger("clipsave.engine", self.settings.log_level)
+        self._logger = get_logger(
+            "clipsave.engine", self.settings.log_level, self.settings.log_format
+        )
 
     def _base_ydl_opts(self) -> dict[str, Any]:
         opts: dict[str, Any] = {
@@ -351,9 +356,13 @@ class MediaEngine:
         return opts
 
     def _should_skip_local_dns(self) -> bool:
-        # On internal-only Docker worker networks with no external DNS, delegate external
-        # hostname DNS resolution + IP SSRF checks to the egress proxy (Smokescreen).
-        return bool(self.settings.egress_proxy_url) and self._resolver is None
+        # Activate ONLY in the worker role on internal-only Docker networks where external
+        # DNS is disabled; API and CLI processes ALWAYS verify DNS locally.
+        return (
+            self.settings.process_role == "worker"
+            and bool(self.settings.egress_proxy_url)
+            and self._resolver is None
+        )
 
     def _validate_and_reverify(self, url: str) -> str:
         skip_dns = self._should_skip_local_dns()
@@ -607,6 +616,7 @@ class MediaEngine:
             "audio_format": audio_format,
             "bitrate": bitrate,
             "server_mode": self.settings.server_mode,
+            "process_role": self.settings.process_role,
             "job_timeout_seconds": effective_timeout,
             "max_filesize_mb": self.settings.max_filesize_mb,
             "max_duration_seconds": self.settings.max_duration_seconds,

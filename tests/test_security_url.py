@@ -184,9 +184,21 @@ def test_validate_url_with_skip_dns_still_blocks_ssrf_literals_and_hosts() -> No
         "http://169.254.169.254/latest/meta-data/",
         "http://metadata.google.internal/",
         "http://[::1]/",
+        "http://[::ffff:127.0.0.1]/",
+        "http://[::ffff:169.254.169.254]/",
+        "http://[::ffff:7f00:1]/",
+        "http://2130706433/",
+        "http://0x7f000001/",
+        "http://0x7f.0.0.1/",
+        "http://0177.0.0.1/",
+        "http://017700000001/",
+        "http://127.1/",
+        "http://10.1/",
         "file:///etc/passwd",
     ):
         with pytest.raises(ValidationError):
             validate_url(bad, skip_dns=True)
+        with pytest.raises(ValidationError):
+            validate_url(bad, skip_dns=False, resolver=PUBLIC_RESOLVER)
     ok = validate_url("https://www.youtube.com/watch?v=jNQXAC9IVRw", skip_dns=True)
     assert ok.ascii_host == "www.youtube.com"

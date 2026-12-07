@@ -117,10 +117,11 @@ def _make_settings(
     monkeypatch.setenv("CLIPSAVE_RATE_LIMIT_MAX_REQUESTS", str(max_requests))
     monkeypatch.setenv("CLIPSAVE_MAX_QUEUED_JOBS", str(max_queued))
     monkeypatch.delenv("CLIPSAVE_FFMPEG_PATH", raising=False)
-    if env == "production":
+    if env in {"production", "staging"}:
         monkeypatch.setenv("CLIPSAVE_REDIS_URL", "redis://:prod_redis_pw@localhost:6379/0")
         monkeypatch.setenv("CLIPSAVE_TURNSTILE_ENABLED", "1")
         monkeypatch.setenv("CLIPSAVE_TURNSTILE_SECRET", "turnstile_prod_secret")
+        monkeypatch.setenv("CLIPSAVE_EGRESS_PROXY_URL", "http://egress-proxy:4750")
         monkeypatch.setenv("CLIPSAVE_DEBUG", "0")
     return Settings.from_env()
 
@@ -383,9 +384,12 @@ def test_production_mode_fails_closed_on_missing_security_settings(
         monkeypatch.setenv("CLIPSAVE_REDIS_URL", "redis://:strong_pw@redis:6379/0")
         monkeypatch.setenv("CLIPSAVE_TURNSTILE_ENABLED", "1")
         monkeypatch.setenv("CLIPSAVE_TURNSTILE_SECRET", "turnstile_secret_val")
+        monkeypatch.setenv("CLIPSAVE_TURNSTILE_SITE_KEY", "0x4AAAAAAA_real_site_key")
+        monkeypatch.setenv("CLIPSAVE_EGRESS_PROXY_URL", "http://egress-proxy:4750")
         monkeypatch.setenv("CLIPSAVE_FORWARDED_ALLOW_IPS", "127.0.0.1")
         monkeypatch.setenv("CLIPSAVE_DEBUG", "0")
         monkeypatch.delenv("CLIPSAVE_FFMPEG_PATH", raising=False)
+        monkeypatch.delenv("NEXT_PUBLIC_TURNSTILE_SITE_KEY", raising=False)
 
     _set_valid_prod()
     assert Settings.from_env().is_production is True
@@ -402,23 +406,58 @@ def test_production_mode_fails_closed_on_missing_security_settings(
     with pytest.raises(ValueError, match="CLIPSAVE_TURNSTILE_SECRET"):
         Settings.from_env()
 
-    # 3. Redis without auth password
+    # 3. Cloudflare dummy Turnstile secret rejected in production
+    for dummy_secret in (
+        "1x0000000000000000000000000000000AA",
+        "2x0000000000000000000000000000000AA",
+        "3x0000000000000000000000000000000AA",
+    ):
+        _set_valid_prod()
+        monkeypatch.setenv("CLIPSAVE_TURNSTILE_SECRET", dummy_secret)
+        with pytest.raises(ValueError, match="test/dummy"):
+            Settings.from_env()
+
+    # 4. Cloudflare dummy Turnstile site key rejected in production
+    for dummy_site_key in (
+        "1x00000000000000000000AA",
+        "2x00000000000000000000AB",
+        "3x00000000000000000000FF",
+    ):
+        _set_valid_prod()
+        monkeypatch.setenv("CLIPSAVE_TURNSTILE_SITE_KEY", dummy_site_key)
+        with pytest.raises(ValueError, match="test/dummy"):
+            Settings.from_env()
+
+    # 5. Missing CLIPSAVE_EGRESS_PROXY_URL rejected in production
+    _set_valid_prod()
+    monkeypatch.delenv("CLIPSAVE_EGRESS_PROXY_URL", raising=False)
+    with pytest.raises(ValueError, match="CLIPSAVE_EGRESS_PROXY_URL"):
+        Settings.from_env()
+
+    # 6. Redis without auth password
     _set_valid_prod()
     monkeypatch.setenv("CLIPSAVE_REDIS_URL", "redis://redis:6379/0")
     with pytest.raises(ValueError, match="CLIPSAVE_REDIS_URL"):
         Settings.from_env()
 
-    # 4. Debug enabled in production
+    # 7. Debug enabled in production
     _set_valid_prod()
     monkeypatch.setenv("CLIPSAVE_DEBUG", "1")
     with pytest.raises(ValueError, match="CLIPSAVE_DEBUG"):
         Settings.from_env()
 
-    # 5. Missing signing secret
+    # 8. Missing signing secret
     _set_valid_prod()
     monkeypatch.setenv("CLIPSAVE_SIGNING_SECRET", "short")
     with pytest.raises(ValueError, match="CLIPSAVE_SIGNING_SECRET"):
         Settings.from_env()
+
+    # 9. Staging permits official Cloudflare test keys while still enforcing all other locks
+    _set_valid_prod()
+    monkeypatch.setenv("CLIPSAVE_ENV", "staging")
+    monkeypatch.setenv("CLIPSAVE_TURNSTILE_SECRET", "1x0000000000000000000000000000000AA")
+    monkeypatch.setenv("CLIPSAVE_TURNSTILE_SITE_KEY", "1x00000000000000000000AA")
+    assert Settings.from_env().is_hardened is True
 
 
 def test_api_turnstile_verification_enforced_when_enabled(tmp_path: Path, monkeypatch) -> None:
@@ -529,3 +568,125 @@ async def test_uvicorn_proxy_headers_ignores_spoofed_xff_from_untrusted_source(
 
     # Trusted proxy 127.0.0.1 forwarding a distinct client IP IS honored.
     assert await _call_from_peer("127.0.0.1", "203.0.113.55") == 200
+
+
+def test_phase4_session_rate_limits_blocklist_disk_cap_dlq_and_metrics(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from click.testing import CliRunner
+
+    from clipsave.api.rate_limit import block_ip, block_url, unblock_ip, unblock_url
+    from clipsave.exceptions import NetworkError
+    from clipsave.ops import ops
+    from clipsave.worker.jobs import JobStore
+
+    monkeypatch.delenv("CLIPSAVE_RATE_LIMIT_MAX_REQUESTS", raising=False)
+    monkeypatch.setenv("CLIPSAVE_ENV", "development")
+    monkeypatch.setenv("CLIPSAVE_DOWNLOAD_DIR", str(tmp_path / "dl"))
+    monkeypatch.setenv("CLIPSAVE_JOB_STORAGE_DIR", str(tmp_path / "jobs"))
+    monkeypatch.setenv("CLIPSAVE_SIGNING_SECRET", "S" * 48)
+    monkeypatch.setenv("CLIPSAVE_INFO_RATE_LIMIT_MAX_REQUESTS", "2")
+    monkeypatch.setenv("CLIPSAVE_JOBS_RATE_LIMIT_MAX_REQUESTS", "1")
+    monkeypatch.setenv("CLIPSAVE_DISK_CAP_MB", "64")
+    monkeypatch.delenv("CLIPSAVE_FFMPEG_PATH", raising=False)
+
+    settings = Settings.from_env()
+    redis = fakeredis.FakeRedis()
+    queue = FakeQueue()
+    engine = FakeMediaEngine(settings=settings, resolver=_public_resolver)
+    app = create_app(
+        settings=settings,
+        redis_client=redis,
+        queue=queue,
+        engine=engine,
+        resolver=_public_resolver,
+    )
+    client = TestClient(app)
+
+    # 1. Session token issued cleanly and enforced across /api/info & /api/jobs
+    info_1 = client.post("/api/info", json={"url": "https://www.youtube.com/watch?v=1"})
+    assert info_1.status_code == 200
+    session_tok = info_1.headers["x-clipsave-session"]
+    info_2 = client.post(
+        "/api/info",
+        json={"url": "https://www.youtube.com/watch?v=1"},
+        headers={"X-ClipSave-Session": session_tok},
+    )
+    assert info_2.status_code == 200
+    info_3 = client.post(
+        "/api/info",
+        json={"url": "https://www.youtube.com/watch?v=1"},
+        headers={"X-ClipSave-Session": session_tok},
+    )
+    assert info_3.status_code == 429
+
+    job_1 = client.post(
+        "/api/jobs",
+        json={"url": "https://www.youtube.com/watch?v=1", "type": "video"},
+        headers={"X-ClipSave-Session": session_tok},
+    )
+    assert job_1.status_code == 202
+    job_2 = client.post(
+        "/api/jobs",
+        json={"url": "https://www.youtube.com/watch?v=1", "type": "video"},
+        headers={"X-ClipSave-Session": session_tok},
+    )
+    assert job_2.status_code == 429
+
+    # 2. URL DMCA takedown -> HTTP 451 & IP block -> HTTP 403
+    blocked_target = "https://www.youtube.com/watch?v=dmca999&token=ignore"
+    block_url(redis, url=blocked_target, reason="dmca-123")
+    dmca_resp = client.post("/api/info", json={"url": blocked_target})
+    assert dmca_resp.status_code == 451
+    assert unblock_url(redis, url=blocked_target) is True
+
+    block_ip(redis, client_ip="testclient", secret=settings.signing_secret)
+    ip_blocked = client.post("/api/info", json={"url": "https://www.youtube.com/watch?v=ok"})
+    assert ip_blocked.status_code == 403
+    assert unblock_ip(redis, client_ip="testclient", secret=settings.signing_secret) is True
+
+    # 3. Dead-letter store writes redacted metadata with TTL on permanent failure
+    class FailingEngine(FakeMediaEngine):
+        def download_video(self, *args: Any, **kwargs: Any) -> DownloadResult:
+            raise NetworkError("Upstream connection reset on https://example.com/v?secret=1")
+
+    job_id = job_1.json()["job_id"]
+    execute_media_job(
+        job_id=job_id,
+        url="https://www.youtube.com/watch?v=1",
+        job_type="video",
+        redis_client=redis,
+        settings=settings,
+        engine=FailingEngine(settings=settings, resolver=_public_resolver),
+        use_subprocess_isolation=False,
+    )
+    dlq_key = f"clipsave:dlq:{job_id}"
+    assert redis.exists(dlq_key) == 1
+    assert redis.ttl(dlq_key) > 0
+
+    # 4. Operational metrics report queue, DLQ, disk, and Redis stats
+    metrics = client.get("/api/metrics")
+    assert metrics.status_code == 200
+    body = metrics.json()
+    assert body["dlq_depth"] >= 1
+    assert "redis_memory_usage_pct" in body
+    assert body["disk_cap_bytes"] == 64 * 1024 * 1024
+
+    # 5. Cleanup cap eviction removes leftover expired directories
+    stale_dir = settings.job_storage_dir / "expired-job-dir"
+    stale_dir.mkdir(parents=True, exist_ok=True)
+    (stale_dir / "payload.bin").write_bytes(b"X" * 1024)
+    import os
+    import time
+
+    old_ts = time.time() - 500
+    os.utime(stale_dir, (old_ts, old_ts))
+    store = JobStore(redis, settings)
+    assert store.cleanup_expired_directories() >= 1
+    assert not stale_dir.exists()
+
+    # 6. Ops CLI runs cleanly
+    runner = CliRunner()
+    res = runner.invoke(ops, ["--help"])
+    assert res.exit_code == 0
+    assert "block-url" in res.output

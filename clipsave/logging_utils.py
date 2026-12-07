@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
+from datetime import UTC, datetime
 from urllib.parse import urlsplit
 
 _URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
@@ -51,13 +53,37 @@ def scrub_sensitive_text(text: str) -> str:
     return _URL_IN_TEXT_RE.sub(lambda m: redact_url(m.group(0)), text)
 
 
-def get_logger(name: str, level: str = "INFO") -> logging.Logger:
-    """Create or retrieve a logger configured for safe terminal/server output."""
+class _JsonLogFormatter(logging.Formatter):
+    """Structured JSON formatter that scrubs sensitive URL tokens/queries from messages."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        payload = {
+            "ts": datetime.fromtimestamp(record.created, tz=UTC).isoformat(),
+            "level": record.levelname,
+            "logger": record.name,
+            "message": scrub_sensitive_text(record.getMessage()),
+        }
+        return json.dumps(payload, ensure_ascii=True)
+
+
+class _SafeTextFormatter(logging.Formatter):
+    """Text formatter that scrubs sensitive URL tokens/queries from messages."""
+
+    def format(self, record: logging.LogRecord) -> str:
+        ts = self.formatTime(record, self.datefmt)
+        return f"{ts} {record.levelname} {record.name}: {scrub_sensitive_text(record.getMessage())}"
+
+
+def get_logger(name: str, level: str = "INFO", log_format: str = "text") -> logging.Logger:
+    """Create or retrieve a logger configured for safe structured JSON or terminal output."""
     logger = logging.getLogger(name)
     numeric_level = getattr(logging, level.upper(), logging.INFO)
     logger.setLevel(numeric_level)
-    if not logger.handlers:
+    logger.propagate = False
+    desired_cls = _JsonLogFormatter if log_format == "json" else _SafeTextFormatter
+    if not logger.handlers or not isinstance(logger.handlers[0].formatter, desired_cls):
+        logger.handlers.clear()
         handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter("%(levelname)s %(name)s: %(message)s"))
+        handler.setFormatter(desired_cls())
         logger.addHandler(handler)
     return logger

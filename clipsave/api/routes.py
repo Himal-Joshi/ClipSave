@@ -11,9 +11,18 @@ import yt_dlp.version
 from fastapi import APIRouter, HTTPException, Request, Response, status
 from fastapi.responses import StreamingResponse
 from redis import Redis
-from rq import Queue, Worker
+from rq import Queue, Retry, Worker
 
-from clipsave.api.rate_limit import enforce_queue_backpressure, enforce_rate_limit
+from clipsave.api.rate_limit import (
+    enforce_disk_cap,
+    enforce_ip_not_blocked,
+    enforce_queue_backpressure,
+    enforce_rate_limit,
+    enforce_url_not_blocked,
+    get_directory_size_bytes,
+    issue_session_token,
+    resolve_session_id,
+)
 from clipsave.api.schemas import (
     FormatItemResponse,
     HealthResponse,
@@ -22,6 +31,7 @@ from clipsave.api.schemas import (
     JobCreateRequest,
     JobCreateResponse,
     JobStatusResponse,
+    MetricsResponse,
 )
 from clipsave.api.thumbnails import fetch_proxied_thumbnail, register_thumbnail_token
 from clipsave.api.turnstile import verify_turnstile_token
@@ -38,6 +48,7 @@ from clipsave.exceptions import (
     RateLimitError,
     RedirectBlockedError,
     SecurityError,
+    TakedownError,
     TokenExpiredError,
     UnsupportedSiteError,
     ValidationError,
@@ -114,6 +125,11 @@ def _map_api_error(exc: ClipSaveError) -> HTTPException:
             status_code=status.HTTP_502_BAD_GATEWAY,
             detail="Unable to reach upstream media source.",
         )
+    if isinstance(exc, TakedownError):
+        return HTTPException(
+            status_code=status.HTTP_451_UNAVAILABLE_FOR_LEGAL_REASONS,
+            detail="Content is unavailable due to an abuse or DMCA takedown block.",
+        )
     if isinstance(exc, SecurityError):
         return HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -131,6 +147,99 @@ def _client_ip(request: Request) -> str:
     return "unknown"
 
 
+def _resolve_or_issue_session(request: Request, response: Response, secret: str) -> str:
+    raw = request.headers.get("x-clipsave-session") or request.cookies.get("clipsave_sid")
+    verified = resolve_session_id(raw, secret)
+    if verified:
+        return verified
+    issued = issue_session_token(secret)
+    response.headers["X-ClipSave-Session"] = issued
+    return resolve_session_id(issued, secret) or issued
+
+
+def _collect_telemetry(
+    *,
+    redis_client: Redis,
+    queue: Any,
+    settings: Settings,
+) -> dict[str, Any]:
+    """Gather non-sensitive operational metrics and threshold alerts."""
+    redis_ok = False
+    workers_online = 0
+    queue_depth = 0
+    dlq_depth = 0
+    used_mem = 0
+    max_mem = 0
+    evicted = 0
+
+    try:
+        redis_ok = bool(redis_client.ping())
+    except Exception:
+        redis_ok = False
+
+    if redis_ok:
+        try:
+            queue_depth = len(queue)
+        except Exception:
+            queue_depth = 0
+        try:
+            if isinstance(queue, Queue):
+                workers_online = len(Worker.all(connection=redis_client))
+        except Exception:
+            workers_online = 0
+        try:
+            mem_info = redis_client.info("memory")
+            if isinstance(mem_info, dict):
+                used_mem = int(mem_info.get("used_memory") or 0)
+                max_mem = int(mem_info.get("maxmemory") or 0)
+        except Exception:
+            used_mem = 0
+            max_mem = 0
+        try:
+            stats_info = redis_client.info("stats")
+            if isinstance(stats_info, dict):
+                evicted = int(stats_info.get("evicted_keys") or 0)
+        except Exception:
+            evicted = 0
+        try:
+            dlq_depth = sum(
+                1 for _ in redis_client.scan_iter(match="clipsave:dlq:*", count=100)
+            )
+        except Exception:
+            dlq_depth = 0
+
+    disk_used = get_directory_size_bytes(settings.job_storage_dir)
+    disk_cap = settings.disk_cap_bytes
+    mem_pct = round((used_mem / max_mem) * 100.0, 2) if max_mem > 0 else 0.0
+    disk_pct = round((disk_used / disk_cap) * 100.0, 2) if disk_cap > 0 else 0.0
+
+    alerts: list[str] = []
+    if not redis_ok:
+        alerts.append("redis_unavailable")
+    if max_mem > 0 and mem_pct >= settings.redis_memory_alert_pct:
+        alerts.append("redis_memory_high")
+    if evicted > 0:
+        alerts.append("redis_evictions_detected")
+    if disk_cap > 0 and disk_pct >= settings.disk_alert_pct:
+        alerts.append("disk_usage_high")
+    if queue_depth >= settings.max_queued_jobs:
+        alerts.append("queue_backlog_high")
+
+    return {
+        "redis_ok": redis_ok,
+        "workers_online": workers_online,
+        "queue_depth": queue_depth,
+        "dlq_depth": dlq_depth,
+        "disk_used_bytes": disk_used,
+        "disk_cap_bytes": disk_cap,
+        "redis_used_memory_bytes": used_mem,
+        "redis_maxmemory_bytes": max_mem,
+        "redis_memory_usage_pct": mem_pct,
+        "redis_evicted_keys": evicted,
+        "alerts": alerts,
+    }
+
+
 def create_router(
     *,
     settings: Settings,
@@ -143,18 +252,26 @@ def create_router(
 ) -> APIRouter:
     """Build the FastAPI router with injected dependencies for clean testing."""
     router = APIRouter(prefix="/api")
-    logger = get_logger("clipsave.api", settings.log_level)
+    logger = get_logger("clipsave.api", settings.log_level, settings.log_format)
     store = JobStore(redis_client, settings)
 
     @router.post("/info", response_model=InfoResponse)
-    def post_info(payload: InfoRequest, request: Request) -> InfoResponse:
+    def post_info(payload: InfoRequest, request: Request, response: Response) -> InfoResponse:
         try:
+            client_ip = _client_ip(request)
+            enforce_ip_not_blocked(
+                redis_client, client_ip=client_ip, secret=settings.signing_secret
+            )
+            enforce_url_not_blocked(redis_client, url=payload.url)
+            session_id = _resolve_or_issue_session(request, response, settings.signing_secret)
             enforce_rate_limit(
                 redis_client,
-                client_ip=_client_ip(request),
+                client_ip=client_ip,
                 secret=settings.signing_secret,
-                window_seconds=settings.rate_limit_window_seconds,
-                max_requests=settings.rate_limit_max_requests,
+                window_seconds=settings.info_rate_limit_window_seconds,
+                max_requests=settings.info_rate_limit_max_requests,
+                scope="info",
+                session_id=session_id,
             )
             media = engine.fetch_info(payload.url)
             thumb_path = register_thumbnail_token(
@@ -195,35 +312,46 @@ def create_router(
         response_model=JobCreateResponse,
         status_code=status.HTTP_202_ACCEPTED,
     )
-    def post_jobs(payload: JobCreateRequest, request: Request) -> JobCreateResponse:
+    def post_jobs(
+        payload: JobCreateRequest, request: Request, response: Response
+    ) -> JobCreateResponse:
         try:
+            client_ip = _client_ip(request)
+            enforce_ip_not_blocked(
+                redis_client, client_ip=client_ip, secret=settings.signing_secret
+            )
+            enforce_url_not_blocked(redis_client, url=payload.url)
+            session_id = _resolve_or_issue_session(request, response, settings.signing_secret)
             enforce_rate_limit(
                 redis_client,
-                client_ip=_client_ip(request),
+                client_ip=client_ip,
                 secret=settings.signing_secret,
-                window_seconds=settings.rate_limit_window_seconds,
-                max_requests=settings.rate_limit_max_requests,
+                window_seconds=settings.jobs_rate_limit_window_seconds,
+                max_requests=settings.jobs_rate_limit_max_requests,
+                scope="jobs",
+                session_id=session_id,
             )
             if settings.turnstile_enabled:
                 verify_turnstile_token(
                     payload.turnstile_token,
                     secret=settings.turnstile_secret,
-                    remote_ip=_client_ip(request),
+                    remote_ip=client_ip,
                     proxy_url=settings.egress_proxy_url,
                     transport=turnstile_transport,
                 )
             enforce_queue_backpressure(queue, max_queued_jobs=settings.max_queued_jobs)
+            enforce_disk_cap(settings.job_storage_dir, disk_cap_bytes=settings.disk_cap_bytes)
 
             validated = validate_url(
                 payload.url, max_length=settings.max_url_length, resolver=resolver
             )
             reverify_url_dns(validated, resolver=resolver)
+            enforce_url_not_blocked(redis_client, url=validated.url)
             platform = detect_platform(validated.url)
 
             job_id = store.create_job(platform=platform, job_type=payload.type.value)
-            queue.enqueue(
-                execute_media_job,
-                kwargs={
+            enqueue_kwargs: dict[str, Any] = {
+                "kwargs": {
                     "job_id": job_id,
                     "url": validated.url,
                     "job_type": payload.type.value,
@@ -231,12 +359,15 @@ def create_router(
                     "audio_format": payload.format.value,
                     "bitrate": payload.bitrate.value,
                 },
-                job_id=job_id,
-                job_timeout=settings.job_timeout_seconds + 15,
-                ttl=settings.job_timeout_seconds + 300,
-                result_ttl=0,
-                failure_ttl=300,
-            )
+                "job_id": job_id,
+                "job_timeout": settings.job_timeout_seconds + 15,
+                "ttl": settings.job_timeout_seconds + 300,
+                "result_ttl": 0,
+                "failure_ttl": settings.dead_letter_ttl_seconds,
+            }
+            if isinstance(queue, Queue) and settings.job_max_retries > 0:
+                enqueue_kwargs["retry"] = Retry(max=settings.job_max_retries, interval=[5, 15])
+            queue.enqueue(execute_media_job, **enqueue_kwargs)
             logger.info(
                 "Enqueued job %s (%s) for %s",
                 job_id,
@@ -351,26 +482,47 @@ def create_router(
 
     @router.get("/health", response_model=HealthResponse)
     def health(response: Response) -> HealthResponse:
-        redis_ok = False
-        workers_online = 0
-        try:
-            redis_ok = bool(redis_client.ping())
-            if isinstance(queue, Queue):
-                workers_online = len(Worker.all(connection=redis_client))
-        except Exception:
-            redis_ok = False
-
+        telemetry = _collect_telemetry(
+            redis_client=redis_client, queue=queue, settings=settings
+        )
         ffmpeg_status = check_ffmpeg(settings.ffmpeg_path)
-        healthy = redis_ok and ffmpeg_status.installed
+        healthy = bool(telemetry["redis_ok"]) and ffmpeg_status.installed
+        alerts: list[str] = list(telemetry["alerts"])
+        if not ffmpeg_status.installed:
+            alerts.append("ffmpeg_missing")
+        if alerts:
+            logger.warning("Operational alerts active: %s", ",".join(alerts))
         if not healthy:
             response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
 
         return HealthResponse(
             status="ok" if healthy else "degraded",
-            redis="ok" if redis_ok else "unavailable",
+            redis="ok" if telemetry["redis_ok"] else "unavailable",
             ffmpeg="ok" if ffmpeg_status.installed else "missing",
             ytdlp_version=str(yt_dlp.version.__version__),
-            workers_online=workers_online,
+            workers_online=int(telemetry["workers_online"]),
+            alerts=alerts,
+        )
+
+    @router.get("/metrics", response_model=MetricsResponse)
+    def metrics(response: Response) -> MetricsResponse:
+        telemetry = _collect_telemetry(
+            redis_client=redis_client, queue=queue, settings=settings
+        )
+        if not telemetry["redis_ok"]:
+            response.status_code = status.HTTP_503_SERVICE_UNAVAILABLE
+        return MetricsResponse(
+            status="ok" if telemetry["redis_ok"] else "degraded",
+            queue_depth=int(telemetry["queue_depth"]),
+            workers_online=int(telemetry["workers_online"]),
+            dlq_depth=int(telemetry["dlq_depth"]),
+            disk_used_bytes=int(telemetry["disk_used_bytes"]),
+            disk_cap_bytes=int(telemetry["disk_cap_bytes"]),
+            redis_used_memory_bytes=int(telemetry["redis_used_memory_bytes"]),
+            redis_maxmemory_bytes=int(telemetry["redis_maxmemory_bytes"]),
+            redis_memory_usage_pct=float(telemetry["redis_memory_usage_pct"]),
+            redis_evicted_keys=int(telemetry["redis_evicted_keys"]),
+            alerts=list(telemetry["alerts"]),
         )
 
     return router

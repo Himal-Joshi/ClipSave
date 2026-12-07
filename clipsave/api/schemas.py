@@ -120,3 +120,22 @@ class HealthResponse(BaseModel):
     ffmpeg: str
     ytdlp_version: str
     workers_online: int
+    alerts: list[str] = Field(default_factory=list)
+
+
+class MetricsResponse(BaseModel):
+    """Non-sensitive operational telemetry for monitoring and alerting."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    status: str
+    queue_depth: int
+    workers_online: int
+    dlq_depth: int
+    disk_used_bytes: int
+    disk_cap_bytes: int
+    redis_used_memory_bytes: int
+    redis_maxmemory_bytes: int
+    redis_memory_usage_pct: float
+    redis_evicted_keys: int
+    alerts: list[str] = Field(default_factory=list)

@@ -45,16 +45,16 @@ def create_app(
 ) -> FastAPI:
     """Create and configure the ClipSave FastAPI application."""
     cfg = settings or Settings.from_env()
-    logger = get_logger("clipsave.api.app", cfg.log_level)
+    logger = get_logger("clipsave.api.app", cfg.log_level, cfg.log_format)
 
-    docs_url = None if cfg.is_production else "/docs"
-    redoc_url = None if cfg.is_production else "/redoc"
-    openapi_url = None if cfg.is_production else "/openapi.json"
+    docs_url = None if cfg.is_hardened else "/docs"
+    redoc_url = None if cfg.is_hardened else "/redoc"
+    openapi_url = None if cfg.is_hardened else "/openapi.json"
 
     app = FastAPI(
         title="ClipSave API",
-        version="0.2.0",
-        debug=False if cfg.is_production else cfg.debug_mode,
+        version="0.4.0",
+        debug=False if cfg.is_hardened else cfg.debug_mode,
         docs_url=docs_url,
         redoc_url=redoc_url,
         openapi_url=openapi_url,
@@ -66,7 +66,8 @@ def create_app(
         allow_origins=[cfg.frontend_origin],
         allow_credentials=False,
         allow_methods=["GET", "POST", "OPTIONS"],
-        allow_headers=["Content-Type"],
+        allow_headers=["Content-Type", "X-ClipSave-Session"],
+        expose_headers=["X-ClipSave-Session"],
     )
 
     conn = redis_client or Redis.from_url(cfg.redis_url)

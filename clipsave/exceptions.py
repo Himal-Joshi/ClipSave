@@ -65,3 +65,7 @@ class QueueFullError(ClipSaveError):
 
 class JobNotFoundError(ClipSaveError):
     """Raised when a requested job or artifact does not exist or has expired."""
+
+
+class TakedownError(ClipSaveError):
+    """Raised when a URL has been blocked under abuse or DMCA takedown policy."""

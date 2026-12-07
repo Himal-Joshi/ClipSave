@@ -182,21 +182,75 @@ class JobStore:
         if target.is_relative_to(base) and target != base:
             shutil.rmtree(target, ignore_errors=True)
 
+    @staticmethod
+    def _dlq_key(job_id: str) -> str:
+        return f"clipsave:dlq:{job_id}"
+
+    def record_dead_letter(
+        self,
+        *,
+        job_id: str,
+        platform: str,
+        job_type: str,
+        error_type: str,
+        message: str,
+    ) -> None:
+        """Record a permanently failed job metadata entry in the bounded-TTL dead-letter store."""
+        payload = {
+            "job_id": job_id,
+            "platform": platform,
+            "job_type": job_type,
+            "error_type": error_type,
+            "message": scrub_sensitive_text(message)[:240],
+            "failed_at": int(time.time()),
+        }
+        self._redis.set(
+            self._dlq_key(job_id),
+            json.dumps(payload),
+            ex=self._settings.dead_letter_ttl_seconds,
+        )
+
     def cleanup_expired_directories(self) -> int:
-        """Remove any leftover job directories whose job records expired or exceeded TTL."""
+        """Remove expired temp directories and enforce the hard storage cap."""
         base = self._settings.job_storage_dir.resolve()
         if not base.exists():
             return 0
         removed = 0
         now = time.time()
         max_age = self._settings.download_ttl_seconds + 300
+        survivors: list[tuple[float, int, Path]] = []
+
         for child in base.iterdir():
             if not child.is_dir():
                 continue
+            try:
+                mtime = child.stat().st_mtime
+            except OSError:
+                continue
             job_exists = bool(self._redis.exists(self._job_key(child.name)))
-            age = now - child.stat().st_mtime
+            age = now - mtime
             if (not job_exists and age > 60) or age > max_age:
                 shutil.rmtree(child, ignore_errors=True)
+                removed += 1
+                continue
+            dir_bytes = 0
+            for item in child.rglob("*"):
+                if item.is_file() and not item.is_symlink():
+                    with contextlib.suppress(OSError):
+                        dir_bytes += item.stat().st_size
+            survivors.append((mtime, dir_bytes, child))
+
+        # Enforce hard disk cap by evicting oldest directories first down to 90% of cap.
+        total_bytes = sum(size for _, size, _ in survivors)
+        target_cap = int(self._settings.disk_cap_bytes * 0.9)
+        if total_bytes > self._settings.disk_cap_bytes:
+            survivors.sort(key=lambda item: item[0])
+            for _, size, dir_path in survivors:
+                if total_bytes <= target_cap:
+                    break
+                shutil.rmtree(dir_path, ignore_errors=True)
+                self._redis.delete(self._job_key(dir_path.name))
+                total_bytes -= size
                 removed += 1
         return removed
 
@@ -216,7 +270,7 @@ def execute_media_job(
 ) -> None:
     """RQ job entrypoint: executes download/conversion in an isolated job directory."""
     cfg = settings or Settings.from_env()
-    logger = get_logger("clipsave.worker", cfg.log_level)
+    logger = get_logger("clipsave.worker", cfg.log_level, cfg.log_format)
     conn = redis_client or Redis.from_url(cfg.redis_url)
     store = JobStore(conn, cfg)
 
@@ -295,24 +349,62 @@ def execute_media_job(
             scrub_sensitive_text(str(exc)),
         )
         shutil.rmtree(job_dir, ignore_errors=True)
+        is_transient = isinstance(exc, (NetworkError, JobTimeoutError))
+        current_job = None
+        if is_transient:
+            with contextlib.suppress(Exception):
+                from rq import get_current_job
+
+                current_job = get_current_job()
+        retries_left = getattr(current_job, "retries_left", 0) or 0
+        if is_transient and retries_left > 0:
+            with contextlib.suppress(JobNotFoundError):
+                store.update_job(job_id, status="retrying", progress=0, error=None)
+            raise
+
         with contextlib.suppress(JobNotFoundError):
-            store.update_job(
+            rec = store.update_job(
                 job_id,
                 status="failed",
                 progress=0,
                 error=_generic_error_message(exc),
                 output_path=None,
             )
+            store.record_dead_letter(
+                job_id=job_id,
+                platform=str(rec.get("platform") or "unknown"),
+                job_type=job_type,
+                error_type=type(exc).__name__,
+                message=_generic_error_message(exc),
+            )
     except Exception as exc:
         logger.error("Unexpected failure in job %s: %s", job_id, type(exc).__name__)
         shutil.rmtree(job_dir, ignore_errors=True)
+        current_job = None
+        with contextlib.suppress(Exception):
+            from rq import get_current_job
+
+            current_job = get_current_job()
+        retries_left = getattr(current_job, "retries_left", 0) or 0
+        if retries_left > 0:
+            with contextlib.suppress(JobNotFoundError):
+                store.update_job(job_id, status="retrying", progress=0, error=None)
+            raise
+
         with contextlib.suppress(JobNotFoundError):
-            store.update_job(
+            rec = store.update_job(
                 job_id,
                 status="failed",
                 progress=0,
                 error="Media processing failed. Please try again.",
                 output_path=None,
+            )
+            store.record_dead_letter(
+                job_id=job_id,
+                platform=str(rec.get("platform") or "unknown"),
+                job_type=job_type,
+                error_type=type(exc).__name__,
+                message="Unexpected worker failure.",
             )
     finally:
         store.cleanup_expired_directories()

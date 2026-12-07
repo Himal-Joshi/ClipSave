@@ -50,6 +50,7 @@ def main() -> int:
     settings = dataclasses.replace(
         base_settings,
         server_mode=bool(payload.get("server_mode", base_settings.server_mode)),
+        process_role=str(payload.get("process_role", base_settings.process_role)),
         download_dir=output_dir,
         job_timeout_seconds=int(
             payload.get("job_timeout_seconds", base_settings.job_timeout_seconds)

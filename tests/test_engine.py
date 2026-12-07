@@ -222,3 +222,33 @@ def test_media_engine_has_no_cookie_support(tmp_path: Path, monkeypatch) -> None
     engine = MediaEngine(settings=settings, resolver=_public_resolver)
     with pytest.raises(TypeError):
         engine.fetch_info("https://www.youtube.com/watch?v=vid2", cookies_from_browser="chrome")  # type: ignore[call-arg]
+
+
+def test_skip_dns_activates_only_in_worker_role_never_api(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setenv("CLIPSAVE_ENV", "development")
+    monkeypatch.setenv("CLIPSAVE_DOWNLOAD_DIR", str(tmp_path / "dl"))
+    monkeypatch.setenv("CLIPSAVE_JOB_STORAGE_DIR", str(tmp_path / "jobs"))
+    monkeypatch.setenv("CLIPSAVE_EGRESS_PROXY_URL", "http://egress-proxy:4750")
+    monkeypatch.delenv("CLIPSAVE_FFMPEG_PATH", raising=False)
+
+    # API role with egress proxy must NEVER skip local DNS
+    monkeypatch.setenv("CLIPSAVE_SERVER_MODE", "1")
+    monkeypatch.setenv("CLIPSAVE_PROCESS_ROLE", "api")
+    api_settings = Settings.from_env()
+    api_engine = MediaEngine(settings=api_settings)
+    assert api_engine._should_skip_local_dns() is False
+    with pytest.raises(ValidationError, match="resolve hostname"):
+        api_engine._validate_and_reverify("https://nonexistent.invalid/video.mp4")
+
+    # Worker role with egress proxy skips local DNS while still blocking literal/encoded SSRF
+    monkeypatch.setenv("CLIPSAVE_PROCESS_ROLE", "worker")
+    worker_settings = Settings.from_env()
+    worker_engine = MediaEngine(settings=worker_settings)
+    assert worker_engine._should_skip_local_dns() is True
+    assert (
+        worker_engine._validate_and_reverify("https://nonexistent.invalid/video.mp4")
+        == "https://nonexistent.invalid/video.mp4"
+    )
+    for bad in ("http://2130706433/", "http://[::ffff:127.0.0.1]/", "http://169.254.169.254/"):
+        with pytest.raises(ValidationError):
+            worker_engine._validate_and_reverify(bad)

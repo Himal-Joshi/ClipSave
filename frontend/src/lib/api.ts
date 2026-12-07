@@ -77,12 +77,30 @@ async function parseErrorDetail(res: Response): Promise<string> {
   return `Request failed (${res.status}).`;
 }
 
+let activeSessionToken: string | null = null;
+
+function captureSessionHeader(res: Response): void {
+  const tok = res.headers?.get?.("X-ClipSave-Session");
+  if (tok && tok.trim()) {
+    activeSessionToken = tok.trim();
+  }
+}
+
+function buildJsonHeaders(): Record<string, string> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (activeSessionToken) {
+    headers["X-ClipSave-Session"] = activeSessionToken;
+  }
+  return headers;
+}
+
 export async function fetchMediaInfo(url: string): Promise<MediaInfoResponse> {
   const res = await fetch(`${getApiBaseUrl()}/api/info`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: buildJsonHeaders(),
     body: JSON.stringify({ url }),
   });
+  captureSessionHeader(res);
   if (!res.ok) {
     throw new Error(await parseErrorDetail(res));
   }
@@ -92,9 +110,10 @@ export async function fetchMediaInfo(url: string): Promise<MediaInfoResponse> {
 export async function createMediaJob(payload: JobCreatePayload): Promise<JobCreateResponse> {
   const res = await fetch(`${getApiBaseUrl()}/api/jobs`, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: buildJsonHeaders(),
     body: JSON.stringify(payload),
   });
+  captureSessionHeader(res);
   if (!res.ok) {
     throw new Error(await parseErrorDetail(res));
   }

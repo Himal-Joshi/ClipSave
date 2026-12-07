@@ -2,6 +2,9 @@ services:
   egress-proxy:
     build:
       context: ./docker/smokescreen
+    mem_limit: 256m
+    cpus: "0.50"
+    pids_limit: 128
     read_only: true
     cap_drop:
       - ALL
@@ -18,8 +21,11 @@ services:
     restart: unless-stopped
 
   redis:
-    image: redis:7.4-alpine
+    image: redis:7.4-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     user: "999:999"
+    mem_limit: 320m
+    cpus: "0.50"
+    pids_limit: 64
     command:
       - redis-server
       - /usr/local/etc/redis/redis.conf
@@ -55,15 +61,24 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:8000:8000"
+    mem_limit: 512m
+    cpus: "1.0"
+    pids_limit: 128
     environment:
       CLIPSAVE_ENV: ${CLIPSAVE_ENV:-production}
       CLIPSAVE_SERVER_MODE: "1"
+      CLIPSAVE_PROCESS_ROLE: "api"
       CLIPSAVE_REDIS_URL: redis://:${CLIPSAVE_REDIS_PASSWORD:?Set CLIPSAVE_REDIS_PASSWORD}@redis:6379/0
       CLIPSAVE_SIGNING_SECRET: ${CLIPSAVE_SIGNING_SECRET:?Set CLIPSAVE_SIGNING_SECRET}
       CLIPSAVE_FRONTEND_ORIGIN: ${CLIPSAVE_FRONTEND_ORIGIN:-http://localhost:3000}
       CLIPSAVE_FORWARDED_ALLOW_IPS: ${CLIPSAVE_FORWARDED_ALLOW_IPS:-127.0.0.1}
       CLIPSAVE_TURNSTILE_ENABLED: ${CLIPSAVE_TURNSTILE_ENABLED:-1}
       CLIPSAVE_TURNSTILE_SECRET: ${CLIPSAVE_TURNSTILE_SECRET:?Set CLIPSAVE_TURNSTILE_SECRET}
+      CLIPSAVE_INFO_RATE_LIMIT_MAX_REQUESTS: ${CLIPSAVE_INFO_RATE_LIMIT_MAX_REQUESTS:-10}
+      CLIPSAVE_JOBS_RATE_LIMIT_MAX_REQUESTS: ${CLIPSAVE_JOBS_RATE_LIMIT_MAX_REQUESTS:-5}
+      CLIPSAVE_JOB_MAX_RETRIES: ${CLIPSAVE_JOB_MAX_RETRIES:-2}
+      CLIPSAVE_DISK_CAP_MB: ${CLIPSAVE_DISK_CAP_MB:-2048}
+      CLIPSAVE_LOG_FORMAT: ${CLIPSAVE_LOG_FORMAT:-json}
       CLIPSAVE_JOB_STORAGE_DIR: /var/lib/clipsave/jobs
       CLIPSAVE_EGRESS_PROXY_URL: http://egress-proxy:4750
       HTTP_PROXY: http://egress-proxy:4750
@@ -90,6 +105,9 @@ services:
     build:
       context: .
     command: ["python", "-m", "clipsave.worker.main"]
+    mem_limit: 1536m
+    cpus: "2.0"
+    pids_limit: 256
     depends_on:
       redis:
         condition: service_healthy
@@ -98,6 +116,12 @@ services:
     environment:
       CLIPSAVE_ENV: ${CLIPSAVE_ENV:-production}
       CLIPSAVE_SERVER_MODE: "1"
+      CLIPSAVE_PROCESS_ROLE: "worker"
+      CLIPSAVE_WORKER_CONCURRENCY: ${CLIPSAVE_WORKER_CONCURRENCY:-2}
+      CLIPSAVE_JOB_MAX_RETRIES: ${CLIPSAVE_JOB_MAX_RETRIES:-2}
+      CLIPSAVE_DISK_CAP_MB: ${CLIPSAVE_DISK_CAP_MB:-2048}
+      CLIPSAVE_CLEANUP_INTERVAL_SECONDS: ${CLIPSAVE_CLEANUP_INTERVAL_SECONDS:-180}
+      CLIPSAVE_LOG_FORMAT: ${CLIPSAVE_LOG_FORMAT:-json}
       CLIPSAVE_REDIS_URL: redis://:${CLIPSAVE_REDIS_PASSWORD:?Set CLIPSAVE_REDIS_PASSWORD}@redis:6379/0
       CLIPSAVE_SIGNING_SECRET: ${CLIPSAVE_SIGNING_SECRET:?Set CLIPSAVE_SIGNING_SECRET}
       CLIPSAVE_TURNSTILE_ENABLED: ${CLIPSAVE_TURNSTILE_ENABLED:-1}

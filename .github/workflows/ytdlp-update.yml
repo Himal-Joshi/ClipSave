@@ -1,0 +1,79 @@
+name: Scheduled yt-dlp Update
+
+on:
+  schedule:
+    # Weekly Monday 06:00 UTC check for new yt-dlp releases
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+env:
+  GIT_DEFAULT_HASH: sha256
+
+jobs:
+  bump-ytdlp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Query latest yt-dlp version on PyPI and update pins
+        id: check
+        run: |
+          python - <<'PY'
+          import json, os, re, urllib.request
+          from pathlib import Path
+
+          with urllib.request.urlopen("https://pypi.org/pypi/yt-dlp/json", timeout=15) as resp:
+              data = json.loads(resp.read().decode("utf-8"))
+          latest = data["info"]["version"]
+
+          req_path = Path("requirements.txt")
+          req_text = req_path.read_text(encoding="utf-8")
+          m = re.search(r"^yt-dlp==([^\s]+)$", req_text, flags=re.MULTILINE)
+          current = m.group(1) if m else ""
+          if current == latest:
+              print("changed=false")
+              Path(os.environ["GITHUB_OUTPUT"]).write_text("changed=false\n", encoding="utf-8")
+          else:
+              req_path.write_text(
+                  re.sub(r"^yt-dlp==[^\s]+$", f"yt-dlp=={latest}", req_text, flags=re.MULTILINE),
+                  encoding="utf-8",
+              )
+              py_path = Path("pyproject.toml")
+              py_text = py_path.read_text(encoding="utf-8")
+              py_path.write_text(
+                  re.sub(r'"yt-dlp==[^"]+"', f'"yt-dlp=={latest}"', py_text),
+                  encoding="utf-8",
+              )
+              out = Path(__import__("os").environ["GITHUB_OUTPUT"])
+              out.write_text(f"changed=true\ncurrent={current}\nlatest={latest}\n", encoding="utf-8")
+          PY
+      - name: Install updated dependencies and run gated unit + live platform checks
+        if: steps.check.outputs.changed == 'true'
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+          python -m pip install --upgrade pip
+          pip install -r requirements-dev.txt
+          pytest -v
+          pytest -m live tests/test_live_platforms.py -v
+          bandit -r clipsave -c pyproject.toml
+          pip-audit -r requirements.txt
+      - name: Open Pull Request for tested yt-dlp bump
+        if: steps.check.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@22a9089034f40e5a961c8808d113e2c98fb63676 # v7
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          commit-message: "chore(deps): bump yt-dlp from ${{ steps.check.outputs.current }} to ${{ steps.check.outputs.latest }}"
+          title: "chore(deps): bump yt-dlp to ${{ steps.check.outputs.latest }}"
+          body: |
+            Automated weekly `yt-dlp` update candidate.
+            - Previous version: `${{ steps.check.outputs.current }}`
+            - New version: `${{ steps.check.outputs.latest }}`
+            - Verified with `pytest -v`, `pytest -m live tests/test_live_platforms.py -v`, `bandit`, and `pip-audit`.
+          branch: "deps/yt-dlp-${{ steps.check.outputs.latest }}"
+          delete-branch: true

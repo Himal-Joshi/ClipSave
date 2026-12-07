@@ -7,7 +7,7 @@ export default defineConfig({
   testDir: "./e2e",
   testMatch: /fullstack\.spec\.ts/,
   timeout: 90_000,
-  retries: 0,
+  retries: 1,
   use: {
     baseURL: "http://127.0.0.1:3000",
     trace: "on-first-retry",

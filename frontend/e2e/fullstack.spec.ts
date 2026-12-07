@@ -12,9 +12,15 @@ test("full-stack E2E against live Docker Compose API, worker, Redis, and Turnsti
   await urlBox.fill(SAMPLE_PUBLIC_MP4);
   await expect(page.getByTestId("platform-badge")).toHaveText("Public Link");
 
-  // Real POST /api/info against FastAPI backend
-  await page.getByRole("button", { name: "Inspect" }).click();
-  await expect(page.getByRole("heading", { name: "flower" })).toBeVisible({ timeout: 25_000 });
+  // Real POST /api/info against FastAPI backend (with explicit diagnostic if external MDN fixture fails)
+  try {
+    await page.getByRole("button", { name: "Inspect" }).click();
+    await expect(page.getByRole("heading", { name: "flower" })).toBeVisible({ timeout: 25_000 });
+  } catch (err) {
+    throw new Error(
+      `External sample video fixture (${SAMPLE_PUBLIC_MP4}) inspection failed or upstream host was unreachable/rate-limited. Check CI logs to distinguish external MDN flake from backend error. Original error: ${err instanceof Error ? err.message : String(err)}`
+    );
+  }
 
   // Wait for Cloudflare Turnstile test widget (1x00000000000000000000AA) to issue token
   const submitBtn = page.getByRole("button", { name: /convert to mp4/i });

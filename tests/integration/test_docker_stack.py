@@ -121,9 +121,9 @@ print("REDIRECT_SSRF_BLOCKED_OK")
 import os, httpx
 proxy = os.environ["CLIPSAVE_EGRESS_PROXY_URL"]
 assert proxy.startswith("http://")
-# Direct connection without proxy must fail (proving egress MUST traverse Smokescreen)
+# Direct connection with trust_env=False must fail (proving egress MUST traverse Smokescreen)
 try:
-    with httpx.Client(timeout=3.0) as direct:
+    with httpx.Client(timeout=3.0, trust_env=False) as direct:
         direct.get("https://1.1.1.1/")
     raise AssertionError("Direct internet succeeded without Smokescreen!")
 except httpx.HTTPError:

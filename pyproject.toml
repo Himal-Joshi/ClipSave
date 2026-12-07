@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=75.0.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "clipsave"
+version = "0.1.0"
+description = "Open-source media downloader and converter CLI prototype (Phase 1)"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "click==8.5.1",
+    "fastapi==0.165.2",
+    "httpx==0.29.0",
+    "pydantic==2.14.4",
+    "python-dotenv==1.2.4",
+    "redis==8.2.0",
+    "rich==15.0.0",
+    "rq==3.0.1",
+    "uvicorn==0.55.0",
+    "yt-dlp==2026.12.6",
+]
+
+[project.scripts]
+clipsave = "clipsave.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q -m 'not live and not integration'"
+markers = [
+    "live: marks tests that hit external URLs (deselected by default)",
+    "integration: marks integration tests requiring external services/network (deselected by default)",
+]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "S", "SIM", "RUF"]
+ignore = ["S101"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S101", "S105", "S106", "S108"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_return_any = true
+warn_unused_configs = true
+disallow_untyped_defs = true
+
+[[tool.mypy.overrides]]
+module = ["yt_dlp", "yt_dlp.*"]
+ignore_missing_imports = true
+
+[tool.bandit]
+exclude_dirs = [".venv", "tests"]
+skips = []

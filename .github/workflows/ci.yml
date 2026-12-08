@@ -180,11 +180,11 @@ jobs:
         env:
           CLIPSAVE_UPLOAD_RATE_LIMIT_MAX_REQUESTS: "200"
           CLIPSAVE_DOWNLOAD_RATE_LIMIT_MAX_REQUESTS: "200"
-          CLIPSAVE_MAX_QUEUED_JOBS: "8"
+          CLIPSAVE_MAX_QUEUED_JOBS: "5"
         run: |
           docker compose up -d --no-build api
           for i in $(seq 1 30); do
-            if curl -fsS http://127.0.0.1:8000/api/health; then
+            if curl -fsS http://127.0.0.1:8000/api/health >/dev/null 2>&1; then
               break
             fi
             sleep 1

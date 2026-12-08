@@ -126,8 +126,8 @@ def main() -> int:
                 )
         raise AssertionError(f"Upload #{idx} never left backpressure after retries")
 
-    # Burst 16 concurrent threads at once so > max_queued_jobs (8) triggers 503 backpressure
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    # Burst 24 concurrent threads at once so > max_queued_jobs (5) triggers 503 backpressure
+    with ThreadPoolExecutor(max_workers=24) as pool:
         futures = [pool.submit(_submit_with_retry, i) for i in range(total_jobs)]
         for fut in as_completed(futures):
             try:

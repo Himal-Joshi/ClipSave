@@ -740,7 +740,10 @@ class MediaEngine:
                     tmp_out.exists(),
                     tail,
                 )
-                raise ExtractionError("Media conversion failed during ffmpeg processing.")
+                raise ExtractionError(
+                    f"Media conversion failed during ffmpeg processing "
+                    f"(rc={proc.returncode}): {tail}"
+                )
 
             verify_output_file(
                 tmp_out,

@@ -482,6 +482,8 @@ def build_safe_ffmpeg_command(
         ffmpeg_bin,
         "-nostdin",
         "-y",
+        "-threads",
+        "2",
         "-protocol_whitelist",
         "file,pipe",
         "-f",

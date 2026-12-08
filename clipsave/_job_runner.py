@@ -20,7 +20,7 @@ def _apply_posix_rlimits(memory_mb: int, max_filesize_mb: int) -> None:
         return
     import resource
 
-    mem_bytes = memory_mb * 1024 * 1024
+    mem_bytes = max(memory_mb, 1536) * 1024 * 1024
     # Allow extra headroom for intermediate video/audio streams before merge
     fsize_bytes = max(max_filesize_mb * 2, 128) * 1024 * 1024
     for limit_name, cap in (

@@ -700,44 +700,58 @@ try:
 except OSError:
     pass
 
-# 2. Subprocess env passed to ffprobe/ffmpeg contains ZERO secrets (including Redis URL/password!)
+# 2. Subprocess env passed to real ffprobe & real /usr/bin/env contains ZERO secrets
+import subprocess as sp
 with tempfile.TemporaryDirectory() as d:
     p = Path(d)
     sample = p / "in.mp4"
-    sample.write_bytes(b"\\x00\\x00\\x00\\x18ftypmp42" + b"\\x00" * 64)
-    dump_path = p / "sub_env.json"
-    spy = p / "ffprobe"
-    spy.write_text(
-        f'''#!/usr/bin/env python3
-import json, os
-open({str(dump_path)!r}, "w").write(json.dumps(dict(os.environ)))
-print(json.dumps({{
-    "format": {{
-        "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
-        "duration": "1.0",
-        "size": "128",
-        "bit_rate": "64000",
-    }},
-    "streams": [{{"codec_type": "video", "width": 160, "height": 120, "r_frame_rate": "10/1"}}]
-}}))
-'''
+    sp.run(
+        [
+            "/usr/bin/ffmpeg", "-v", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(sample),
+        ],
+        check=True,
     )
-    spy.chmod(0o755)
-    probe_media_safely(
-        sample,
-        forced_format="mov,mp4,m4a,3gp,3g2,mj2",
-        ffprobe_bin=str(spy),
-        max_duration_seconds=300,
-        max_width=3840,
-        max_height=2160,
-        max_filesize_bytes=10_000_000,
-    )
-    child_env = json.loads(dump_path.read_text())
-    for k, v in child_env.items():
-        assert not k.startswith("CLIPSAVE_"), f"Leaked {k} into ffprobe subprocess!"
-        assert "REDIS" not in k.upper() and "SECRET" not in k.upper() and "PROXY" not in k.upper()
-        pw = os.environ.get("CLIPSAVE_REDIS_PASSWORD", "")
-        assert not pw or pw not in v
+    captured_envs = []
+    real_run = sp.run
+    def _spy_run(*args, **kwargs):
+        if "env" in kwargs and kwargs["env"] is not None:
+            captured_envs.append(dict(kwargs["env"]))
+        return real_run(*args, **kwargs)
+    sp.run = _spy_run
+    try:
+        probed = probe_media_safely(
+            sample,
+            forced_format="mov,mp4,m4a,3gp,3g2,mj2",
+            ffprobe_bin="/usr/bin/ffprobe",
+            max_duration_seconds=300,
+            max_width=3840,
+            max_height=2160,
+            max_filesize_bytes=10_000_000,
+        )
+        assert probed.has_video
+    finally:
+        sp.run = real_run
+    assert len(captured_envs) == 1
+    env_out = real_run(
+        ["/usr/bin/env"],
+        env=build_minimal_media_subprocess_env(work_dir=p, ffmpeg_bin="/usr/bin/ffprobe"),
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout
+    dumped = dict(line.split("=", 1) for line in env_out.splitlines() if "=" in line)
+    for child_env in (captured_envs[0], dumped):
+        for k, v in child_env.items():
+            assert not k.startswith("CLIPSAVE_"), f"Leaked {k} into ffprobe subprocess!"
+            assert (
+                "REDIS" not in k.upper()
+                and "SECRET" not in k.upper()
+                and "PROXY" not in k.upper()
+            )
+            pw = os.environ.get("CLIPSAVE_REDIS_PASSWORD", "")
+            assert not pw or pw not in v
 print("OFFLINE_SUBPROCESS_ENV_ISOLATION_OK")
 """
         proc = _compose_exec("worker-offline", ["python", "-c", script], check=True)

@@ -225,12 +225,23 @@ jobs:
           python3 - <<'PY'
           import json, ssl, subprocess, urllib.error, urllib.request
 
-          # 1. Port 8000 must NOT be published on host
-          port_out = subprocess.run(
-              ["docker", "compose", "-f", "docker-compose.yml", "-f", "deploy/docker-compose.prod.yml", "port", "api", "8000"],
-              capture_output=True, text=True
-          )
-          assert port_out.returncode != 0 or not port_out.stdout.strip(), f"Port 8000 leaked: {port_out.stdout}"
+          # 1. Port 8000 must NOT be published on host (check Docker NetworkSettings + direct TCP connect refused)
+          import socket
+          api_cid = subprocess.check_output(
+              ["docker", "compose", "-f", "docker-compose.yml", "-f", "deploy/docker-compose.prod.yml", "ps", "-q", "api"],
+              text=True,
+          ).strip()
+          api_info = json.loads(subprocess.check_output(["docker", "inspect", api_cid], text=True))[0]
+          assert not api_info["HostConfig"].get("PortBindings"), f"Port 8000 bindings leaked: {api_info['HostConfig'].get('PortBindings')}"
+          sock = socket.socket()
+          sock.settimeout(2)
+          try:
+              sock.connect(("127.0.0.1", 8000))
+              raise AssertionError("Port 8000 unexpectedly accepted host connection!")
+          except OSError:
+              pass
+          finally:
+              sock.close()
 
           # 2. HTTP port 80 must redirect to HTTPS
           class NoRedirect(urllib.request.HTTPRedirectHandler):

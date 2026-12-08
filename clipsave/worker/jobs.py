@@ -264,6 +264,221 @@ class JobStore:
         return removed
 
 
+def _requires_offline_conversion(
+    *,
+    job_type: str,
+    target_format: str | None,
+    start_seconds: float | None,
+    end_seconds: float | None,
+    target_size_mb: int | None,
+) -> bool:
+    """Return True whenever a job involves any ffmpeg conversion, trim, extraction, or ZIP."""
+    if job_type in {"upload_convert", "audio", "compress", "subtitle", "thumbnail", "batch"}:
+        return True
+    if start_seconds is not None or end_seconds is not None or target_size_mb is not None:
+        return True
+    return bool(target_format and target_format.lower().lstrip(".") != "mp4")
+
+
+def _cleanup_staged_files(job_dir: Path, staged_paths: list[str]) -> None:
+    """Remove staged intermediate media files while preserving final output artifacts."""
+    for raw_p in staged_paths:
+        with contextlib.suppress(OSError):
+            p = Path(raw_p).resolve()
+            if p.is_relative_to(job_dir) and p.is_file():
+                p.unlink(missing_ok=True)
+    stage_sub = job_dir / "staged"
+    if stage_sub.is_dir():
+        shutil.rmtree(stage_sub, ignore_errors=True)
+
+
+def _handle_job_failure(
+    *,
+    exc: Exception,
+    job_id: str,
+    job_type: str,
+    job_dir: Path,
+    store: JobStore,
+    logger: Any,
+    allow_transient_retry: bool,
+) -> None:
+    """Purge temp artifacts, log scrubbed reason, handle RQ retry, or write bounded DLQ."""
+    if isinstance(exc, ClipSaveError):
+        logger.warning(
+            "Job %s failed (%s): %s",
+            job_id,
+            type(exc).__name__,
+            scrub_sensitive_text(str(exc)),
+        )
+        msg = _generic_error_message(exc)
+        is_transient = allow_transient_retry and isinstance(exc, (NetworkError, JobTimeoutError))
+    else:
+        logger.error("Unexpected failure in job %s: %s", job_id, type(exc).__name__)
+        msg = "Media processing failed. Please try again."
+        is_transient = allow_transient_retry
+
+    shutil.rmtree(job_dir, ignore_errors=True)
+    current_job = None
+    if is_transient:
+        with contextlib.suppress(Exception):
+            from rq import get_current_job
+
+            current_job = get_current_job()
+    retries_left = getattr(current_job, "retries_left", 0) or 0
+    if is_transient and retries_left > 0:
+        with contextlib.suppress(JobNotFoundError):
+            store.update_job(job_id, status="retrying", progress=0, error=None)
+        raise exc
+
+    with contextlib.suppress(JobNotFoundError):
+        rec = store.update_job(
+            job_id,
+            status="failed",
+            progress=0,
+            error=msg,
+            output_path=None,
+        )
+        store.record_dead_letter(
+            job_id=job_id,
+            platform=str(rec.get("platform") or "unknown"),
+            job_type=job_type,
+            error_type=type(exc).__name__,
+            message=msg,
+        )
+
+
+def execute_offline_conversion_job(
+    *,
+    job_id: str,
+    job_type: str,
+    mode: str,
+    bitrate: str = "192",
+    target_format: str = "mp4",
+    start_seconds: float | None = None,
+    end_seconds: float | None = None,
+    target_size_mb: int | None = None,
+    thumbnail_time_seconds: float = 1.0,
+    input_path: str | None = None,
+    input_ext: str | None = None,
+    staged_items: list[dict[str, Any]] | None = None,
+    title: str | None = None,
+    platform: str = "Public Link",
+    redis_client: Redis | None = None,
+    settings: Settings | None = None,
+    engine: MediaEngine | None = None,
+    use_subprocess_isolation: bool = True,
+) -> None:
+    """Offline conversion worker entrypoint (zero network): runs ffmpeg/ffprobe/ZIP cleanly."""
+    cfg = settings or Settings.from_env()
+    logger = get_logger("clipsave.worker.offline", cfg.log_level, cfg.log_format)
+    conn = redis_client or Redis.from_url(cfg.redis_url)
+    store = JobStore(conn, cfg)
+
+    job_dir = (cfg.job_storage_dir.resolve() / job_id).resolve()
+    if not job_dir.is_relative_to(cfg.job_storage_dir.resolve()):
+        raise SecurityError("Invalid job directory.")
+    job_dir.mkdir(parents=True, exist_ok=True)
+
+    staged_paths: list[str] = []
+    if input_path:
+        staged_paths.append(input_path)
+    for item in staged_items or []:
+        if item.get("staged_path"):
+            staged_paths.append(str(item["staged_path"]))
+
+    try:
+        store.update_job(job_id, status="processing", progress=55)
+    except JobNotFoundError:
+        shutil.rmtree(job_dir, ignore_errors=True)
+        return
+
+    logger.info("Offline conversion job %s (%s -> %s)", job_id, mode, target_format)
+
+    def _on_progress(downloaded: int | None, total: int | None, status: str) -> None:
+        pct = 95 if status == "finished" else 75
+        if total and total > 0 and downloaded is not None:
+            pct = max(55, min(95, 55 + int((downloaded / total) * 40)))
+        with contextlib.suppress(JobNotFoundError):
+            store.update_job(job_id, progress=pct)
+
+    try:
+        runner_engine = engine or MediaEngine(settings=cfg)
+        if engine is not None and not use_subprocess_isolation:
+            if mode == "offline_batch":
+                result = engine.offline_batch_convert_and_zip(
+                    staged_items=staged_items or [],
+                    output_dir=job_dir,
+                    target_format=target_format,
+                    bitrate=bitrate,
+                    progress_callback=_on_progress,
+                    timeout_seconds=cfg.job_timeout_seconds,
+                )
+            else:
+                if not input_path or not input_ext:
+                    raise ValidationError("Missing staged input file metadata.")
+                result = engine.convert_local_file(
+                    input_path=Path(input_path),
+                    input_ext=input_ext,
+                    target_format=target_format,
+                    output_dir=job_dir,
+                    title=title or "clipsave_converted",
+                    platform=platform,
+                    bitrate=bitrate,
+                    start_seconds=start_seconds,
+                    end_seconds=end_seconds,
+                    target_size_mb=target_size_mb,
+                    thumbnail_time_seconds=thumbnail_time_seconds,
+                    progress_callback=_on_progress,
+                    timeout_seconds=cfg.job_timeout_seconds,
+                )
+        else:
+            result = runner_engine.run_isolated_job(
+                mode=mode,
+                output_dir=job_dir,
+                bitrate=bitrate,
+                target_format=target_format,
+                start_seconds=start_seconds,
+                end_seconds=end_seconds,
+                target_size_mb=target_size_mb,
+                thumbnail_time_seconds=thumbnail_time_seconds,
+                input_path=input_path,
+                input_ext=input_ext,
+                staged_items=staged_items,
+                title=title,
+                platform=platform,
+                progress_callback=_on_progress,
+                timeout_seconds=cfg.job_timeout_seconds,
+            )
+
+        ext = result.output_path.suffix.lower().lstrip(".")
+        store.update_job(
+            job_id,
+            status="done",
+            progress=100,
+            platform=result.platform,
+            title=result.title,
+            filename=result.output_path.name,
+            content_type=_CONTENT_TYPES.get(ext, "application/octet-stream"),
+            size_bytes=result.size_bytes,
+            output_path=str(result.output_path),
+            error=None,
+        )
+        logger.info("Completed offline conversion %s (%d bytes)", job_id, result.size_bytes)
+    except Exception as exc:
+        _handle_job_failure(
+            exc=exc,
+            job_id=job_id,
+            job_type=job_type,
+            job_dir=job_dir,
+            store=store,
+            logger=logger,
+            allow_transient_retry=False,
+        )
+    finally:
+        _cleanup_staged_files(job_dir, staged_paths)
+        store.cleanup_expired_directories()
+
+
 def execute_media_job(
     *,
     job_id: str,
@@ -284,10 +499,33 @@ def execute_media_job(
     redis_client: Redis | None = None,
     settings: Settings | None = None,
     engine: MediaEngine | None = None,
+    offline_queue: Any = None,
     use_subprocess_isolation: bool = True,
 ) -> None:
-    """RQ job entrypoint: executes download/conversion in an isolated job directory."""
+    """Online/upload RQ job entrypoint: online fetches only; all conversions run offline."""
     cfg = settings or Settings.from_env()
+    if job_type == "upload_convert":
+        execute_offline_conversion_job(
+            job_id=job_id,
+            job_type=job_type,
+            mode="upload_convert",
+            bitrate=bitrate,
+            target_format=target_format or audio_format or "mp4",
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+            target_size_mb=target_size_mb,
+            thumbnail_time_seconds=thumbnail_time_seconds,
+            input_path=input_path,
+            input_ext=input_ext,
+            title=title or "clipsave_upload",
+            platform="Local File",
+            redis_client=redis_client,
+            settings=cfg,
+            engine=engine,
+            use_subprocess_isolation=use_subprocess_isolation,
+        )
+        return
+
     logger = get_logger("clipsave.worker", cfg.log_level, cfg.log_format)
     conn = redis_client or Redis.from_url(cfg.redis_url)
     store = JobStore(conn, cfg)
@@ -311,34 +549,146 @@ def execute_media_job(
     def _on_progress(downloaded: int | None, total: int | None, status: str) -> None:
         pct = last_reported["pct"]
         if total and total > 0 and downloaded is not None:
-            pct = max(5, min(95, int((downloaded / total) * 90) + 5))
+            pct = max(5, min(90, int((downloaded / total) * 85) + 5))
         elif status == "finished":
-            pct = 95
+            pct = 90
         if pct > last_reported["pct"]:
             last_reported["pct"] = pct
             with contextlib.suppress(JobNotFoundError):
                 store.update_job(job_id, progress=pct)
 
+    handed_off_offline = False
     try:
-        if engine is not None and not use_subprocess_isolation:
-            if job_type == "upload_convert":
-                if not input_path or not input_ext:
-                    raise ValidationError("Missing uploaded input file metadata.")
-                result = engine.convert_local_file(
-                    input_path=Path(input_path),
-                    input_ext=input_ext,
-                    target_format=target_format or audio_format,
-                    output_dir=job_dir,
-                    title=title or "clipsave_upload",
-                    bitrate=bitrate,
-                    start_seconds=start_seconds,
-                    end_seconds=end_seconds,
-                    target_size_mb=target_size_mb,
-                    thumbnail_time_seconds=thumbnail_time_seconds,
-                    progress_callback=_on_progress,
-                    timeout_seconds=cfg.job_timeout_seconds,
+        runner_engine = engine or MediaEngine(settings=cfg)
+        needs_convert = _requires_offline_conversion(
+            job_type=job_type,
+            target_format=target_format,
+            start_seconds=start_seconds,
+            end_seconds=end_seconds,
+            target_size_mb=target_size_mb,
+        )
+
+        # In server online-worker mode (or whenever offline_queue is wired), online worker
+        # ONLY fetches raw media and delegates ALL conversions to worker-offline.
+        if needs_convert and (cfg.process_role == "worker" or offline_queue is not None):
+            stage_dir = job_dir / "staged"
+            from rq import Queue
+
+            target_convert_q = (
+                offline_queue
+                if offline_queue is not None
+                else Queue(cfg.rq_convert_queue_name, connection=conn)
+            )
+            eff_fmt = (
+                target_format
+                or (
+                    "mp4"
+                    if job_type == "compress"
+                    else (
+                        "srt"
+                        if job_type == "subtitle"
+                        else "jpg"
+                        if job_type == "thumbnail"
+                        else (audio_format if job_type == "audio" else "mp4")
+                    )
                 )
-            elif job_type == "batch":
+            ).lower().lstrip(".")
+            audio_only = eff_fmt in {"mp3", "m4a", "wav", "ogg"}
+
+            if job_type == "batch":
+                urls_list = batch_urls or ([url] if url else [])
+                if engine is not None and not use_subprocess_isolation:
+                    staged_items = engine.fetch_batch_stage_sources(
+                        urls=urls_list,
+                        stage_dir=stage_dir,
+                        quality=quality,
+                        audio_only=audio_only,
+                        progress_callback=_on_progress,
+                    )
+                else:
+                    stage_res = runner_engine.run_isolated_fetch_stage(
+                        mode="fetch_batch",
+                        url=url,
+                        stage_dir=stage_dir,
+                        quality=quality,
+                        audio_only=audio_only,
+                        batch_urls=urls_list,
+                        progress_callback=_on_progress,
+                        timeout_seconds=cfg.job_timeout_seconds,
+                    )
+                    staged_items = list(stage_res.get("staged_items") or [])
+                store.update_job(job_id, status="processing", progress=50, title="clipsave_batch")
+                target_convert_q.enqueue(
+                    execute_offline_conversion_job,
+                    kwargs={
+                        "job_id": job_id,
+                        "job_type": job_type,
+                        "mode": "offline_batch",
+                        "bitrate": bitrate,
+                        "target_format": eff_fmt,
+                        "staged_items": staged_items,
+                    },
+                    job_id=f"{job_id}_convert",
+                    job_timeout=cfg.job_timeout_seconds + 15,
+                    ttl=cfg.job_timeout_seconds + 300,
+                    result_ttl=0,
+                    failure_ttl=cfg.dead_letter_ttl_seconds,
+                )
+            else:
+                if engine is not None and not use_subprocess_isolation:
+                    stage_meta = engine.fetch_stage_source(
+                        url=url,
+                        stage_dir=stage_dir,
+                        quality=quality,
+                        audio_only=audio_only,
+                        progress_callback=_on_progress,
+                    )
+                else:
+                    stage_meta = runner_engine.run_isolated_fetch_stage(
+                        mode="fetch_stage",
+                        url=url,
+                        stage_dir=stage_dir,
+                        quality=quality,
+                        audio_only=audio_only,
+                        progress_callback=_on_progress,
+                        timeout_seconds=cfg.job_timeout_seconds,
+                    )
+                store.update_job(
+                    job_id,
+                    status="processing",
+                    progress=50,
+                    platform=str(stage_meta["platform"]),
+                    title=str(stage_meta["title"]),
+                )
+                target_convert_q.enqueue(
+                    execute_offline_conversion_job,
+                    kwargs={
+                        "job_id": job_id,
+                        "job_type": job_type,
+                        "mode": "offline_convert",
+                        "bitrate": bitrate,
+                        "target_format": eff_fmt,
+                        "start_seconds": start_seconds,
+                        "end_seconds": end_seconds,
+                        "target_size_mb": target_size_mb,
+                        "thumbnail_time_seconds": thumbnail_time_seconds,
+                        "input_path": str(stage_meta["staged_path"]),
+                        "input_ext": str(stage_meta["staged_ext"]),
+                        "title": str(stage_meta["title"]),
+                        "platform": str(stage_meta["platform"]),
+                    },
+                    job_id=f"{job_id}_convert",
+                    job_timeout=cfg.job_timeout_seconds + 15,
+                    ttl=cfg.job_timeout_seconds + 300,
+                    result_ttl=0,
+                    failure_ttl=cfg.dead_letter_ttl_seconds,
+                )
+            handed_off_offline = True
+            logger.info("Staged fetched media for job %s onto offline conversion queue", job_id)
+            return
+
+        if engine is not None and not use_subprocess_isolation:
+            if job_type == "batch":
                 result = engine.run_batch_zip(
                     urls=batch_urls or ([url] if url else []),
                     output_dir=job_dir,
@@ -350,12 +700,7 @@ def execute_media_job(
                     bitrate=bitrate,
                     progress_callback=_on_progress,
                 )
-            elif job_type in {"compress", "subtitle", "thumbnail"} or (
-                start_seconds is not None
-                or end_seconds is not None
-                or target_size_mb is not None
-                or (target_format and target_format.lower() not in {"mp4", "mp3", "m4a", "wav"})
-            ):
+            elif needs_convert:
                 eff_fmt = target_format or (
                     "mp4"
                     if job_type == "compress"
@@ -393,7 +738,6 @@ def execute_media_job(
                     output_dir=job_dir,
                 )
         else:
-            runner_engine = engine or MediaEngine(settings=cfg)
             result = runner_engine.run_isolated_job(
                 mode=job_type,
                 url=url,
@@ -406,8 +750,6 @@ def execute_media_job(
                 end_seconds=end_seconds,
                 target_size_mb=target_size_mb,
                 thumbnail_time_seconds=thumbnail_time_seconds,
-                input_path=input_path,
-                input_ext=input_ext,
                 batch_urls=batch_urls,
                 title=title,
                 progress_callback=_on_progress,
@@ -428,76 +770,16 @@ def execute_media_job(
             error=None,
         )
         logger.info("Completed job %s (%d bytes)", job_id, result.size_bytes)
-    except ClipSaveError as exc:
-        logger.warning(
-            "Job %s failed (%s): %s",
-            job_id,
-            type(exc).__name__,
-            scrub_sensitive_text(str(exc)),
-        )
-        shutil.rmtree(job_dir, ignore_errors=True)
-        is_transient = isinstance(exc, (NetworkError, JobTimeoutError))
-        current_job = None
-        if is_transient:
-            with contextlib.suppress(Exception):
-                from rq import get_current_job
-
-                current_job = get_current_job()
-        retries_left = getattr(current_job, "retries_left", 0) or 0
-        if is_transient and retries_left > 0:
-            with contextlib.suppress(JobNotFoundError):
-                store.update_job(job_id, status="retrying", progress=0, error=None)
-            raise
-
-        with contextlib.suppress(JobNotFoundError):
-            rec = store.update_job(
-                job_id,
-                status="failed",
-                progress=0,
-                error=_generic_error_message(exc),
-                output_path=None,
-            )
-            store.record_dead_letter(
-                job_id=job_id,
-                platform=str(rec.get("platform") or "unknown"),
-                job_type=job_type,
-                error_type=type(exc).__name__,
-                message=_generic_error_message(exc),
-            )
     except Exception as exc:
-        logger.error("Unexpected failure in job %s: %s", job_id, type(exc).__name__)
-        shutil.rmtree(job_dir, ignore_errors=True)
-        current_job = None
-        with contextlib.suppress(Exception):
-            from rq import get_current_job
-
-            current_job = get_current_job()
-        retries_left = getattr(current_job, "retries_left", 0) or 0
-        if retries_left > 0:
-            with contextlib.suppress(JobNotFoundError):
-                store.update_job(job_id, status="retrying", progress=0, error=None)
-            raise
-
-        with contextlib.suppress(JobNotFoundError):
-            rec = store.update_job(
-                job_id,
-                status="failed",
-                progress=0,
-                error="Media processing failed. Please try again.",
-                output_path=None,
-            )
-            store.record_dead_letter(
-                job_id=job_id,
-                platform=str(rec.get("platform") or "unknown"),
-                job_type=job_type,
-                error_type=type(exc).__name__,
-                message="Unexpected worker failure.",
-            )
+        _handle_job_failure(
+            exc=exc,
+            job_id=job_id,
+            job_type=job_type,
+            job_dir=job_dir,
+            store=store,
+            logger=logger,
+            allow_transient_retry=True,
+        )
     finally:
-        # Never retain uploaded source files after processing finishes
-        if input_path:
-            with contextlib.suppress(OSError):
-                p = Path(input_path).resolve()
-                if p.is_relative_to(job_dir) and p.is_file():
-                    p.unlink(missing_ok=True)
-        store.cleanup_expired_directories()
+        if not handed_off_offline:
+            store.cleanup_expired_directories()

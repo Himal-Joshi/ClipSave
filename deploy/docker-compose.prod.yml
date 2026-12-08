@@ -46,6 +46,7 @@ services:
       - "443:8443"
     environment:
       CLIPSAVE_DOMAIN: ${CLIPSAVE_DOMAIN:?Set domain name}
+      CLIPSAVE_CADDY_MAX_BODY: ${CLIPSAVE_CADDY_MAX_BODY:-102MB}
       HOME: /tmp/caddy-home
       XDG_DATA_HOME: /tmp/caddy-data
       XDG_CONFIG_HOME: /tmp/caddy-config

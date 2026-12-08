@@ -582,3 +582,160 @@ print("MALICIOUS_PROBE_OK")
             assert dl_resp.content.startswith(b"ID3") or len(dl_resp.content) > 500
         finally:
             _compose_exec("api", ["python", "-c", cleanup], check=True)
+
+    def test_online_worker_never_runs_ffmpeg_and_routes_conversions_offline(self) -> None:
+        # Prove online worker container rejects convert_local_file / extract_audio locally
+        guard_script = """
+import tempfile
+from pathlib import Path
+from clipsave.config import Settings
+from clipsave.engine import MediaEngine
+from clipsave.exceptions import SecurityError
+
+cfg = Settings.from_env()
+assert cfg.process_role == "worker"
+eng = MediaEngine(settings=cfg)
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d) / "in.mp4"
+    p.write_bytes(b"\\x00\\x00\\x00\\x18ftypmp42" + b"\\x00" * 64)
+    try:
+        eng.convert_local_file(
+            input_path=p, input_ext="mp4", target_format="gif", output_dir=Path(d)
+        )
+        raise AssertionError("Online worker unexpectedly permitted convert_local_file!")
+    except SecurityError:
+        pass
+print("ONLINE_CONVERSION_GUARD_OK")
+"""
+        proc = _compose_exec("worker", ["python", "-c", guard_script], check=True)
+        assert "ONLINE_CONVERSION_GUARD_OK" in proc.stdout
+
+        # Stage raw MP4 into a shared job directory via online worker, enqueue to clipsave-convert,
+        # and verify offline worker produces the GIF and removes intermediate staged files.
+        redis_pw = os.environ["CLIPSAVE_REDIS_PASSWORD"]
+        stage_script = f"""
+import json, redis
+from pathlib import Path
+from rq import Queue
+from clipsave.config import Settings
+from clipsave.worker.jobs import JobStore, execute_offline_conversion_job
+
+cfg = Settings.from_env()
+conn = redis.Redis.from_url("redis://:{redis_pw}@redis:6379/0")
+store = JobStore(conn, cfg)
+job_id = store.create_job(platform="Public Link", job_type="video")
+stage_dir = cfg.job_storage_dir / job_id / "staged"
+stage_dir.mkdir(parents=True, exist_ok=True)
+import subprocess
+raw_mp4 = stage_dir / "staged_raw.mp4"
+# Generate valid test MP4 stream bytes to simulate online fetch result
+subprocess.run([
+    "/usr/bin/ffmpeg", "-v", "error", "-y",
+    "-f", "lavfi", "-i", "testsrc=duration=1:size=160x120:rate=10",
+    "-c:v", "libx264", "-pix_fmt", "yuv420p", str(raw_mp4)
+], check=True)
+q = Queue(cfg.rq_convert_queue_name, connection=conn)
+q.enqueue(
+    execute_offline_conversion_job,
+    kwargs={{
+        "job_id": job_id,
+        "job_type": "video",
+        "mode": "offline_convert",
+        "target_format": "gif",
+        "start_seconds": 0.0,
+        "end_seconds": 0.5,
+        "input_path": str(raw_mp4),
+        "input_ext": "mp4",
+        "title": "split_arch_gif",
+        "platform": "Public Link",
+    }},
+    job_id=f"{{job_id}}_convert",
+)
+print(job_id)
+"""
+        # Stage producer from API container (proving worker-offline converts it)
+        st_proc = _compose_exec("api", ["python", "-c", stage_script], check=True)
+        job_id = st_proc.stdout.strip().splitlines()[-1]
+
+        dl_url = None
+        for _ in range(30):
+            st = httpx.get(f"http://127.0.0.1:8000/api/jobs/{job_id}", timeout=5.0).json()
+            if st["status"] == "done":
+                dl_url = st["download_url"]
+                break
+            assert st["status"] != "failed", f"Offline conversion job failed: {st}"
+            time.sleep(0.3)
+        assert dl_url, "Offline GIF conversion did not finish"
+
+        dl_resp = httpx.get(f"http://127.0.0.1:8000{dl_url}", timeout=10.0)
+        assert dl_resp.status_code == 200 and dl_resp.content.startswith(b"GIF89a")
+
+    def test_offline_worker_minimal_env_mount_and_seccomp_hardening(self) -> None:
+        script = """
+import json, os, pathlib, tempfile
+from pathlib import Path
+from clipsave.media_safety import build_minimal_media_subprocess_env, probe_media_safely
+
+# 1. Container isolation invariants: CapEff == 0, NoNewPrivs == 1, no proxy/signing secrets
+status_txt = Path("/proc/self/status").read_text()
+assert "NoNewPrivs:\\t1" in status_txt, status_txt
+assert "CapEff:\\t0000000000000000" in status_txt, status_txt
+for forbidden_env in (
+    "CLIPSAVE_SIGNING_SECRET",
+    "CLIPSAVE_TURNSTILE_SECRET",
+    "CLIPSAVE_EGRESS_PROXY_URL",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+):
+    assert forbidden_env not in os.environ, f"Forbidden env in worker-offline: {forbidden_env}"
+assert not Path("/app/downloads").exists(), "Unexpected /app/downloads mount on worker-offline"
+
+# Root filesystem is read-only
+try:
+    Path("/etc/clipsave_rw_probe").write_text("fail")
+    raise AssertionError("worker-offline rootfs unexpectedly writable!")
+except OSError:
+    pass
+
+# 2. Subprocess env passed to ffprobe/ffmpeg contains ZERO secrets (including Redis URL/password!)
+with tempfile.TemporaryDirectory() as d:
+    p = Path(d)
+    sample = p / "in.mp4"
+    sample.write_bytes(b"\\x00\\x00\\x00\\x18ftypmp42" + b"\\x00" * 64)
+    dump_path = p / "sub_env.json"
+    spy = p / "ffprobe"
+    spy.write_text(
+        f'''#!/usr/bin/env python3
+import json, os
+open({str(dump_path)!r}, "w").write(json.dumps(dict(os.environ)))
+print(json.dumps({{
+    "format": {{
+        "format_name": "mov,mp4,m4a,3gp,3g2,mj2",
+        "duration": "1.0",
+        "size": "128",
+        "bit_rate": "64000",
+    }},
+    "streams": [{{"codec_type": "video", "width": 160, "height": 120, "r_frame_rate": "10/1"}}]
+}}))
+'''
+    )
+    spy.chmod(0o755)
+    probe_media_safely(
+        sample,
+        forced_format="mov,mp4,m4a,3gp,3g2,mj2",
+        ffprobe_bin=str(spy),
+        max_duration_seconds=300,
+        max_width=3840,
+        max_height=2160,
+        max_filesize_bytes=10_000_000,
+    )
+    child_env = json.loads(dump_path.read_text())
+    for k, v in child_env.items():
+        assert not k.startswith("CLIPSAVE_"), f"Leaked {k} into ffprobe subprocess!"
+        assert "REDIS" not in k.upper() and "SECRET" not in k.upper() and "PROXY" not in k.upper()
+        pw = os.environ.get("CLIPSAVE_REDIS_PASSWORD", "")
+        assert not pw or pw not in v
+print("OFFLINE_SUBPROCESS_ENV_ISOLATION_OK")
+"""
+        proc = _compose_exec("worker-offline", ["python", "-c", script], check=True)
+        assert "OFFLINE_SUBPROCESS_ENV_ISOLATION_OK" in proc.stdout

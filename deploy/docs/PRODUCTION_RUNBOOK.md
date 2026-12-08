@@ -28,9 +28,13 @@ sudo ufw enable
 sudo ufw status verbose
 ```
 
-### Rate-Limiting Trust Model
+### Rate-Limiting Trust Model & Upload Limits
 - **Primary anti-abuse controls**: verified client IP (`CLIPSAVE_INFO_RATE_LIMIT_*`, `CLIPSAVE_JOBS_RATE_LIMIT_*`, `CLIPSAVE_UPLOAD_RATE_LIMIT_*`, `CLIPSAVE_DOWNLOAD_RATE_LIMIT_*`) backed by Redis plus Cloudflare Turnstile server-side verification (`siteverify`).
 - **Session header convenience**: `X-ClipSave-Session` (HMAC-signed anonymous ID) allows users behind a shared NAT to retain separate session tracking; minting new sessions never resets or bypasses the per-IP counter.
+- **Upload Body Caps (Cloudflare + Caddy + FastAPI)**:
+  - Cloudflare caps proxied HTTP request bodies by plan tier: **Free / Pro = 100 MB** (`413 Payload Too Large` at the edge), **Business = 200 MB**, **Enterprise = 500 MB** (or chunked uploads above plan caps).
+  - Caddy enforces `request_body { max_size {$CLIPSAVE_CADDY_MAX_BODY:102MB} }` on `/api/*` so multipart form overhead fits a 100 MB upload while dropping oversized bodies before FastAPI buffers them, matching FastAPI's streaming `CLIPSAVE_UPLOAD_MAX_MB=100` limit.
+  - Because Caddy sits in front of both `/` and `/api/*`, `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Resource-Policy: same-origin` are enforced uniformly alongside `X-Frame-Options: DENY` and `nosniff`.
 
 ### SSH Hardening & `fail2ban`
 In `/etc/ssh/sshd_config`:

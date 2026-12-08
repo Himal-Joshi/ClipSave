@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import secrets
 import shutil
 import signal
 import subprocess  # nosec B404
@@ -35,6 +36,7 @@ from clipsave.exceptions import (
 from clipsave.logging_utils import get_logger, redact_url
 from clipsave.media_safety import (
     EXT_TO_FORCED_DEMUXER,
+    build_minimal_media_subprocess_env,
     build_safe_ffmpeg_command,
     package_safe_zip,
     probe_media_safely,
@@ -183,8 +185,12 @@ def _format_resolution(fmt: dict[str, Any]) -> str:
     return "unknown"
 
 
-def _quality_format_selector(quality: str) -> str:
+def _quality_format_selector(quality: str, *, allow_ffmpeg_merge: bool = True) -> str:
     """Return an allowlisted yt-dlp format selector for MP4 output."""
+    if not allow_ffmpeg_merge:
+        if quality == "best":
+            return "best[ext=mp4]/best"
+        return f"best[height<={quality}][ext=mp4]/best[height<={quality}]/best"
     if quality == "best":
         return "bestvideo[ext=mp4]+bestaudio[ext=m4a]/bestvideo+bestaudio/best[ext=mp4]/best"
     return (
@@ -363,7 +369,10 @@ class MediaEngine:
             opts["proxy"] = self.settings.egress_proxy_url
         if os.environ.get("SSL_CERT_FILE") or os.environ.get("REQUESTS_CA_BUNDLE"):
             opts["compat_opts"] = ["no-certifi"]
-        if self.settings.ffmpeg_path:
+        # Online worker only fetches media; never expose or invoke ffmpeg from online worker.
+        if self.settings.process_role == "worker":
+            opts["ffmpeg_location"] = os.devnull
+        elif self.settings.ffmpeg_path:
             opts["ffmpeg_location"] = self.settings.ffmpeg_path
         return opts
 
@@ -553,11 +562,12 @@ class MediaEngine:
             raise ValidationError(f"Invalid quality '{quality}'. Allowed values: {allowed}.")
 
         safe_url = self._validate_and_reverify(url)
-
+        allow_merge = self.settings.process_role != "worker"
         extra_opts: dict[str, Any] = {
-            "format": _quality_format_selector(quality),
-            "merge_output_format": "mp4",
+            "format": _quality_format_selector(quality, allow_ffmpeg_merge=allow_merge),
         }
+        if allow_merge:
+            extra_opts["merge_output_format"] = "mp4"
         return self._run_download(
             safe_url=safe_url,
             extra_opts=extra_opts,
@@ -576,6 +586,10 @@ class MediaEngine:
         output_dir: Path | None = None,
     ) -> DownloadResult:
         """Download and extract audio in an allowlisted format and bitrate."""
+        if self.settings.process_role == "worker":
+            raise SecurityError(
+                "Online worker may only fetch raw media; audio conversion must run offline."
+            )
         fmt = audio_format.lower().strip()
         if fmt not in ALLOWED_AUDIO_FORMATS:
             allowed = ", ".join(sorted(ALLOWED_AUDIO_FORMATS))
@@ -622,6 +636,10 @@ class MediaEngine:
         timeout_seconds: int | None = None,
     ) -> DownloadResult:
         """Convert/trim/compress/extract an untrusted local media file via hardened ffmpeg."""
+        if self.settings.process_role == "worker":
+            raise SecurityError(
+                "Online worker is restricted to media fetching; conversions must run offline."
+            )
         fmt = target_format.lower().lstrip(".")
         if fmt not in ALLOWED_OUTPUT_EXTENSIONS or fmt == "zip":
             raise ValidationError(f"Unsupported conversion format: {target_format}")
@@ -687,12 +705,16 @@ class MediaEngine:
             )
 
             eff_timeout = timeout_seconds or self.settings.job_timeout_seconds
+            minimal_env = build_minimal_media_subprocess_env(
+                work_dir=tmp_dir, ffmpeg_bin=ffmpeg_bin
+            )
             popen_kwargs: dict[str, Any] = {
                 "stdin": subprocess.DEVNULL,
                 "stdout": subprocess.PIPE,
                 "stderr": subprocess.PIPE,
                 "text": True,
                 "shell": False,
+                "env": minimal_env,
             }
             if os.name != "nt":
                 popen_kwargs["start_new_session"] = True
@@ -742,14 +764,17 @@ class MediaEngine:
         progress_callback: ProgressCallback | None = None,
         tmp_dir: Path,
     ) -> tuple[str, str, Path, str]:
-        """Download source media into a temporary staging folder for subsequent conversion."""
+        """Download source media into a temporary staging folder without calling ffmpeg."""
         safe_url = self._validate_and_reverify(url)
         platform = detect_platform(safe_url)
         opts = self._base_ydl_opts()
         opts["format"] = (
             "bestaudio/best"
             if audio_only
-            else _quality_format_selector(quality if quality in ALLOWED_VIDEO_QUALITIES else "best")
+            else _quality_format_selector(
+                quality if quality in ALLOWED_VIDEO_QUALITIES else "best",
+                allow_ffmpeg_merge=False,
+            )
         )
         opts["outtmpl"] = str(tmp_dir / "%(id)s.%(ext)s")
         if progress_callback is not None:
@@ -887,87 +912,196 @@ class MediaEngine:
             size_bytes=dest_zip.stat().st_size,
         )
 
-    def run_isolated_job(
+    def fetch_stage_source(
         self,
         *,
-        mode: str,
-        url: str = "",
-        output_dir: Path,
+        url: str,
+        stage_dir: Path,
         quality: str = "best",
-        audio_format: str = "mp3",
+        audio_only: bool = False,
+        progress_callback: ProgressCallback | None = None,
+    ) -> dict[str, Any]:
+        """Fetch raw source media (no ffmpeg) into stage_dir for offline conversion."""
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(stage_dir), prefix="fetch_") as tmp_sub:
+            platform, title, src, src_ext = self._download_raw_for_conversion(
+                url,
+                quality=quality,
+                audio_only=audio_only,
+                progress_callback=progress_callback,
+                tmp_dir=Path(tmp_sub),
+            )
+            dest = stage_dir / f"staged_{secrets.token_urlsafe(12)}.{src_ext}"
+            shutil.move(str(src), str(dest))
+        return {
+            "platform": platform,
+            "title": title,
+            "staged_path": str(dest),
+            "staged_ext": src_ext,
+        }
+
+    def fetch_batch_stage_sources(
+        self,
+        *,
+        urls: list[str],
+        stage_dir: Path,
+        quality: str = "720",
+        audio_only: bool = False,
+        progress_callback: ProgressCallback | None = None,
+    ) -> list[dict[str, Any]]:
+        """Fetch raw source files for a batch job (no ffmpeg conversions on online worker)."""
+        if not urls or len(urls) > self.settings.batch_max_items:
+            raise ValidationError(
+                f"Batch URL count must be between 1 and {self.settings.batch_max_items}."
+            )
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        staged: list[dict[str, Any]] = []
+        cumulative_bytes = 0
+        for idx, item_url in enumerate(urls, start=1):
+            if progress_callback is not None:
+                progress_callback(idx - 1, len(urls), "fetching")
+            item = self.fetch_stage_source(
+                url=item_url,
+                stage_dir=stage_dir,
+                quality=quality,
+                audio_only=audio_only,
+                progress_callback=None,
+            )
+            fsize = Path(item["staged_path"]).stat().st_size
+            cumulative_bytes += fsize
+            if cumulative_bytes > self.settings.max_filesize_bytes:
+                raise ValidationError(
+                    "Batch combined media size exceeds maximum allowed limit."
+                )
+            staged.append(item)
+        return staged
+
+    def offline_batch_convert_and_zip(
+        self,
+        *,
+        staged_items: list[dict[str, Any]],
+        output_dir: Path,
+        target_format: str = "mp4",
         bitrate: str = "192",
-        target_format: str | None = None,
-        start_seconds: float | None = None,
-        end_seconds: float | None = None,
-        target_size_mb: int | None = None,
-        thumbnail_time_seconds: float = 1.0,
-        input_path: str | None = None,
-        input_ext: str | None = None,
-        batch_urls: list[str] | None = None,
-        title: str | None = None,
         progress_callback: ProgressCallback | None = None,
         timeout_seconds: int | None = None,
     ) -> DownloadResult:
-        """Run a download/convert job in a dedicated subprocess with a hard wall-clock kill."""
-        safe_url = ""
-        validated_batch: list[str] = []
-        if mode == "upload_convert":
-            if not input_path or not input_ext:
-                raise ValidationError("Upload conversion requires input file metadata.")
-        elif mode == "batch":
-            candidate_urls = batch_urls or ([url] if url else [])
-            if not candidate_urls or len(candidate_urls) > self.settings.batch_max_items:
-                raise ValidationError(
-                    f"Batch URL count must be between 1 and {self.settings.batch_max_items}."
+        """Convert staged batch files inside worker-offline and package as a safe ZIP."""
+        if self.settings.process_role == "worker":
+            raise SecurityError(
+                "Online worker is restricted to media fetching; batch conversion must run offline."
+            )
+        if not staged_items or len(staged_items) > self.settings.batch_max_items:
+            raise ValidationError("Invalid staged batch item count.")
+        fmt = target_format.lower().lstrip(".")
+        collected: list[tuple[str, Path]] = []
+        cumulative_bytes = 0
+        with tempfile.TemporaryDirectory(prefix="clipsave_offbatch_") as conv_dir_str:
+            conv_dir = Path(conv_dir_str)
+            for idx, item in enumerate(staged_items, start=1):
+                if progress_callback is not None:
+                    progress_callback(idx - 1, len(staged_items), "converting")
+                src_path = Path(str(item["staged_path"]))
+                src_ext = str(item["staged_ext"]).lower().lstrip(".")
+                title = str(item.get("title") or f"item_{idx}")
+                res = self.convert_local_file(
+                    input_path=src_path,
+                    input_ext=src_ext,
+                    target_format=fmt,
+                    output_dir=conv_dir,
+                    title=title,
+                    platform="Batch Item",
+                    bitrate=bitrate,
+                    timeout_seconds=timeout_seconds,
                 )
-            validated_batch = [self._validate_and_reverify(u) for u in candidate_urls]
-            safe_url = validated_batch[0]
-        else:
-            safe_url = self._validate_and_reverify(url)
+                cumulative_bytes += res.size_bytes
+                if cumulative_bytes > self.settings.max_filesize_bytes:
+                    raise ValidationError(
+                        "Batch combined media size exceeds maximum allowed limit."
+                    )
+                collected.append((title, res.output_path))
 
-        effective_timeout = timeout_seconds or self.settings.job_timeout_seconds
+            dest_zip = resolve_safe_output_path(output_dir, "clipsave_batch", "zip")
+            package_safe_zip(
+                collected,
+                dest_zip,
+                max_items=self.settings.batch_max_items,
+                max_total_bytes=self.settings.max_filesize_bytes,
+            )
+        if progress_callback is not None:
+            progress_callback(len(staged_items), len(staged_items), "finished")
+        return DownloadResult(
+            platform="Batch Archive",
+            title="clipsave_batch",
+            output_path=dest_zip,
+            size_bytes=dest_zip.stat().st_size,
+        )
 
-        payload = {
-            "mode": mode,
-            "url": safe_url,
-            "output_dir": str(output_dir.resolve()),
-            "quality": quality,
-            "audio_format": audio_format,
-            "bitrate": bitrate,
-            "target_format": target_format,
-            "start_seconds": start_seconds,
-            "end_seconds": end_seconds,
-            "target_size_mb": target_size_mb,
-            "thumbnail_time_seconds": thumbnail_time_seconds,
-            "input_path": input_path,
-            "input_ext": input_ext,
-            "batch_urls": validated_batch,
-            "title": title,
+    def _build_runner_env(self, *, output_dir: Path) -> dict[str, str]:
+        """Build a secret-free environment for isolated _job_runner subprocesses."""
+        env = build_minimal_media_subprocess_env(work_dir=output_dir)
+        # Preserve Python import resolution without leaking Redis/Turnstile/signing secrets
+        for passthrough in ("PYTHONPATH", "VIRTUAL_ENV", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+            val = os.environ.get(passthrough)
+            if val:
+                env[passthrough] = val
+        # Only non-offline worker/API contexts get the egress proxy URL
+        if self.settings.process_role != "worker-offline" and self.settings.egress_proxy_url:
+            env["CLIPSAVE_EGRESS_PROXY_URL"] = self.settings.egress_proxy_url
+            env["HTTP_PROXY"] = self.settings.egress_proxy_url
+            env["HTTPS_PROXY"] = self.settings.egress_proxy_url
+            env["NO_PROXY"] = os.environ.get("NO_PROXY", "127.0.0.1,localhost")
+        return env
+
+    def _run_runner_subprocess(
+        self,
+        payload: dict[str, Any],
+        *,
+        output_dir: Path,
+        effective_timeout: int,
+        progress_callback: ProgressCallback | None,
+    ) -> dict[str, Any]:
+        """Run clipsave._job_runner with sterile env and hard wall-clock process-tree kill."""
+        runner_payload = {
+            **payload,
             "server_mode": self.settings.server_mode,
             "process_role": self.settings.process_role,
             "job_timeout_seconds": effective_timeout,
             "max_filesize_mb": self.settings.max_filesize_mb,
             "max_duration_seconds": self.settings.max_duration_seconds,
+            "subprocess_memory_mb": self.settings.subprocess_memory_mb,
+            "upload_max_mb": self.settings.upload_max_mb,
+            "max_clip_seconds": self.settings.max_clip_seconds,
+            "max_resolution_width": self.settings.max_resolution_width,
+            "max_resolution_height": self.settings.max_resolution_height,
+            "batch_max_items": self.settings.batch_max_items,
+            "ffmpeg_path": self.settings.ffmpeg_path,
+            "egress_proxy_url": (
+                None
+                if self.settings.process_role == "worker-offline"
+                else self.settings.egress_proxy_url
+            ),
+            "job_storage_dir": str(self.settings.job_storage_dir.resolve()),
         }
-
         popen_kwargs: dict[str, Any] = {
             "stdin": subprocess.PIPE,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.PIPE,
             "text": True,
             "shell": False,
+            "env": self._build_runner_env(output_dir=output_dir),
         }
         if os.name != "nt":
             popen_kwargs["start_new_session"] = True
 
-        # Fixed python executable and internal module with shell=False.
+        # Fixed python executable and internal module with shell=False and zero secrets in env.
         proc = subprocess.Popen(  # nosec B603
             [sys.executable, "-m", "clipsave._job_runner"],
             **popen_kwargs,
         )
         try:
             stdout_data, stderr_data = proc.communicate(
-                input=json.dumps(payload), timeout=effective_timeout
+                input=json.dumps(runner_payload), timeout=effective_timeout
             )
         except subprocess.TimeoutExpired as exc:
             _kill_process_tree(proc)
@@ -990,7 +1124,7 @@ class MediaEngine:
                     )
 
         try:
-            result_data = json.loads(stdout_data.strip() or "{}")
+            result_data: dict[str, Any] = json.loads(stdout_data.strip() or "{}")
         except ValueError as exc:
             raise ExtractionError("Isolated job runner returned invalid output.") from exc
 
@@ -1010,13 +1144,124 @@ class MediaEngine:
             }
             exc_cls = exc_map.get(err_type, ExtractionError)
             raise exc_cls(err_msg)
+        return result_data
+
+    def run_isolated_fetch_stage(
+        self,
+        *,
+        mode: str,
+        url: str = "",
+        stage_dir: Path,
+        quality: str = "best",
+        audio_only: bool = False,
+        batch_urls: list[str] | None = None,
+        progress_callback: ProgressCallback | None = None,
+        timeout_seconds: int | None = None,
+    ) -> dict[str, Any]:
+        """Fetch raw media inside an isolated subprocess on online worker (zero ffmpeg)."""
+        if mode == "fetch_batch":
+            candidate_urls = batch_urls or ([url] if url else [])
+            if not candidate_urls or len(candidate_urls) > self.settings.batch_max_items:
+                raise ValidationError(
+                    f"Batch URL count must be between 1 and {self.settings.batch_max_items}."
+                )
+            validated_batch = [self._validate_and_reverify(u) for u in candidate_urls]
+            safe_url = validated_batch[0]
+        else:
+            validated_batch = []
+            safe_url = self._validate_and_reverify(url)
+
+        stage_dir.mkdir(parents=True, exist_ok=True)
+        effective_timeout = timeout_seconds or self.settings.job_timeout_seconds
+        return self._run_runner_subprocess(
+            {
+                "mode": mode,
+                "url": safe_url,
+                "output_dir": str(stage_dir.resolve()),
+                "quality": quality,
+                "audio_only": audio_only,
+                "batch_urls": validated_batch,
+            },
+            output_dir=stage_dir,
+            effective_timeout=effective_timeout,
+            progress_callback=progress_callback,
+        )
+
+    def run_isolated_job(
+        self,
+        *,
+        mode: str,
+        url: str = "",
+        output_dir: Path,
+        quality: str = "best",
+        audio_format: str = "mp3",
+        bitrate: str = "192",
+        target_format: str | None = None,
+        start_seconds: float | None = None,
+        end_seconds: float | None = None,
+        target_size_mb: int | None = None,
+        thumbnail_time_seconds: float = 1.0,
+        input_path: str | None = None,
+        input_ext: str | None = None,
+        batch_urls: list[str] | None = None,
+        staged_items: list[dict[str, Any]] | None = None,
+        title: str | None = None,
+        platform: str | None = None,
+        progress_callback: ProgressCallback | None = None,
+        timeout_seconds: int | None = None,
+    ) -> DownloadResult:
+        """Run a download/convert job in a dedicated subprocess with a hard wall-clock kill."""
+        safe_url = ""
+        validated_batch: list[str] = []
+        if mode in {"upload_convert", "offline_convert", "offline_batch"}:
+            if mode != "offline_batch" and (not input_path or not input_ext):
+                raise ValidationError("Offline conversion requires staged input file metadata.")
+            if mode == "offline_batch" and not staged_items:
+                raise ValidationError("Offline batch requires staged items.")
+        elif mode == "batch":
+            candidate_urls = batch_urls or ([url] if url else [])
+            if not candidate_urls or len(candidate_urls) > self.settings.batch_max_items:
+                raise ValidationError(
+                    f"Batch URL count must be between 1 and {self.settings.batch_max_items}."
+                )
+            validated_batch = [self._validate_and_reverify(u) for u in candidate_urls]
+            safe_url = validated_batch[0]
+        else:
+            safe_url = self._validate_and_reverify(url)
+
+        effective_timeout = timeout_seconds or self.settings.job_timeout_seconds
+        payload = {
+            "mode": mode,
+            "url": safe_url,
+            "output_dir": str(output_dir.resolve()),
+            "quality": quality,
+            "audio_format": audio_format,
+            "bitrate": bitrate,
+            "target_format": target_format,
+            "start_seconds": start_seconds,
+            "end_seconds": end_seconds,
+            "target_size_mb": target_size_mb,
+            "thumbnail_time_seconds": thumbnail_time_seconds,
+            "input_path": input_path,
+            "input_ext": input_ext,
+            "batch_urls": validated_batch,
+            "staged_items": staged_items,
+            "title": title,
+            "platform": platform,
+        }
+        result_data = self._run_runner_subprocess(
+            payload,
+            output_dir=output_dir,
+            effective_timeout=effective_timeout,
+            progress_callback=progress_callback,
+        )
 
         out_path = Path(str(result_data["output_path"]))
         expected_ext = str(
             target_format
             or (
                 "zip"
-                if mode == "batch"
+                if mode in {"batch", "offline_batch"}
                 else ("mp4" if mode in {"video", "compress"} else audio_format)
             )
         ).lower()

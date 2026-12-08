@@ -222,7 +222,7 @@ class Settings:
         hardened_env = env_name in {"production", "staging"}
 
         signing_secret = os.getenv("CLIPSAVE_SIGNING_SECRET", "").strip()
-        if hardened_env and len(signing_secret) < 32:
+        if hardened_env and process_role != "worker-offline" and len(signing_secret) < 32:
             raise ValueError(
                 "CLIPSAVE_SIGNING_SECRET must be set (>= 32 characters) in production/staging."
             )
@@ -248,7 +248,7 @@ class Settings:
             os.getenv("CLIPSAVE_TURNSTILE_SITE_KEY", "").strip()
             or os.getenv("NEXT_PUBLIC_TURNSTILE_SITE_KEY", "").strip()
         )
-        if turnstile_enabled and not turnstile_secret:
+        if turnstile_enabled and not turnstile_secret and process_role != "worker-offline":
             raise ValueError(
                 "CLIPSAVE_TURNSTILE_SECRET must be set when CLIPSAVE_TURNSTILE_ENABLED=1."
             )
@@ -257,7 +257,7 @@ class Settings:
         debug_mode = _bool_env("CLIPSAVE_DEBUG", False)
 
         if hardened_env:
-            if not turnstile_enabled or not turnstile_secret:
+            if process_role != "worker-offline" and (not turnstile_enabled or not turnstile_secret):
                 raise ValueError(
                     f"In {env_name} (CLIPSAVE_ENV={env_name}), CLIPSAVE_TURNSTILE_ENABLED=1 "
                     "and CLIPSAVE_TURNSTILE_SECRET must be set."
@@ -282,7 +282,7 @@ class Settings:
             if debug_mode:
                 raise ValueError(f"CLIPSAVE_DEBUG must not be enabled in {env_name}.")
 
-        if env_name == "production":
+        if env_name == "production" and process_role != "worker-offline":
             if _is_cloudflare_test_key(turnstile_secret):
                 raise ValueError(
                     "In production, CLIPSAVE_TURNSTILE_SECRET must not use Cloudflare's "

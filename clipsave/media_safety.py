@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import math
+import os
 import shutil
 import subprocess  # nosec B404
 import sys
@@ -105,6 +106,52 @@ class ProbedMedia:
     has_video: bool
     has_audio: bool
     subtitle_count: int
+
+
+def build_minimal_media_subprocess_env(
+    work_dir: Path | None = None,
+    *,
+    ffmpeg_bin: str | None = None,
+) -> dict[str, str]:
+    """Construct a sterile subprocess env for ffmpeg/ffprobe without secrets or proxy vars."""
+    temp_root = (
+        str(work_dir.resolve())
+        if work_dir is not None
+        else (
+            str(Path("/tmp"))  # noqa: S108  # nosec B108
+            if os.name != "nt"
+            else os.environ.get("TEMP", "")
+        )
+    )
+    if os.name == "nt":
+        path_parts = [p for p in (os.environ.get("SYSTEMROOT", r"C:\Windows") + r"\System32",)]
+        if ffmpeg_bin:
+            path_parts.insert(0, str(Path(ffmpeg_bin).resolve().parent))
+        env: dict[str, str] = {
+            "PATH": ";".join(path_parts),
+            "SYSTEMROOT": os.environ.get("SYSTEMROOT", r"C:\Windows"),
+            "COMSPEC": os.environ.get("COMSPEC", r"C:\Windows\System32\cmd.exe"),
+            "TMP": temp_root,
+            "TEMP": temp_root,
+            "HOME": temp_root,
+        }
+        return env
+
+    path_entries = ["/usr/bin", "/bin"]
+    if ffmpeg_bin:
+        parent = str(Path(ffmpeg_bin).resolve().parent)
+        if parent not in path_entries:
+            path_entries.insert(0, parent)
+    return {
+        "PATH": ":".join(path_entries),
+        "LANG": "C.UTF-8",
+        "LC_ALL": "C.UTF-8",
+        "NO_COLOR": "1",
+        "HOME": temp_root,
+        "TMPDIR": temp_root,
+        "TMP": temp_root,
+        "TEMP": temp_root,
+    }
 
 
 def resolve_ffmpeg_binaries(ffmpeg_override: str | None) -> tuple[str, str]:
@@ -370,8 +417,11 @@ def probe_media_safely(
         str(file_path),
     ]
     preexec = (lambda: _apply_probe_rlimits(memory_mb)) if sys.platform != "win32" else None
+    minimal_env = build_minimal_media_subprocess_env(
+        file_path.parent, ffmpeg_bin=ffprobe_bin
+    )
     try:
-        # Fixed binary + arg list with shell=False and file,pipe protocol whitelist.
+        # Fixed binary + arg list with shell=False, file,pipe whitelist, and zero secrets/proxy env.
         proc = subprocess.run(  # noqa: S603  # nosec B603
             cmd,
             capture_output=True,
@@ -379,6 +429,7 @@ def probe_media_safely(
             timeout=10,
             shell=False,
             check=False,
+            env=minimal_env,
             preexec_fn=preexec,
         )
     except (OSError, subprocess.SubprocessError) as exc:

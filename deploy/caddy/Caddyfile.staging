@@ -23,10 +23,15 @@
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "no-referrer"
+		Cross-Origin-Opener-Policy "same-origin"
+		Cross-Origin-Resource-Policy "same-origin"
 	}
 
 	@api path /api/*
 	handle @api {
+		request_body {
+			max_size {$CLIPSAVE_CADDY_MAX_BODY:102MB}
+		}
 		reverse_proxy api:8000 {
 			header_up Host {host}
 			header_up X-Real-IP {client_ip}

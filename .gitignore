@@ -31,3 +31,11 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Tauri Desktop build artifacts & downloaded sidecar binaries (verified via checksums.json)
+desktop/node_modules/
+desktop/dist/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+desktop/src-tauri/binaries/*
+!desktop/src-tauri/binaries/.gitkeep

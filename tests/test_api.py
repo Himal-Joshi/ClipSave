@@ -368,6 +368,8 @@ def test_api_security_headers_cors_and_production_docs_disabled(
     assert "max-age=" in health.headers["strict-transport-security"]
     assert "default-src 'none'" in health.headers["content-security-policy"]
     assert health.headers["referrer-policy"] == "no-referrer"
+    assert health.headers["cross-origin-opener-policy"] == "same-origin"
+    assert health.headers["cross-origin-resource-policy"] == "same-origin"
     assert health.headers["access-control-allow-origin"] == "https://clipsave.example.com"
 
     # Disallowed CORS origin does not receive allow-origin

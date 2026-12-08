@@ -1,6 +1,7 @@
 {
 	http_port 8080
 	https_port 8443
+	default_sni 127.0.0.1
 	local_certs
 	servers {
 		# Same strict Cloudflare CIDRs: untrusted direct clients cannot spoof CF-Connecting-Ip or X-Forwarded-For
@@ -10,7 +11,9 @@
 }
 
 localhost, 127.0.0.1 {
-	tls internal
+	tls internal {
+		on_demand
+	}
 	encode zstd gzip
 
 	@metrics path /api/metrics
@@ -30,7 +33,6 @@ localhost, 127.0.0.1 {
 			header_up Host {host}
 			header_up X-Real-IP {client_ip}
 			header_up X-Forwarded-For {client_ip}
-			header_up X-Forwarded-Proto {scheme}
 		}
 	}
 
@@ -39,7 +41,6 @@ localhost, 127.0.0.1 {
 			header_up Host {host}
 			header_up X-Real-IP {client_ip}
 			header_up X-Forwarded-For {client_ip}
-			header_up X-Forwarded-Proto {scheme}
 		}
 	}
 

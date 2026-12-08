@@ -52,9 +52,7 @@ services:
     volumes:
       - ${CLIPSAVE_CADDYFILE:-./deploy/caddy/Caddyfile}:/etc/caddy/Caddyfile:ro
     tmpfs:
-      - /tmp/caddy-home:uid=10004,gid=10004,mode=0700
-      - /tmp/caddy-data:uid=10004,gid=10004,mode=0700
-      - /tmp/caddy-config:uid=10004,gid=10004,mode=0700
+      - /tmp:uid=10004,gid=10004,mode=0700
     mem_limit: 256m
     cpus: "0.50"
     pids_limit: 128

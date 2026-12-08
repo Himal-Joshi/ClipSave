@@ -176,6 +176,20 @@ jobs:
           fi
           npx playwright install --with-deps chromium
           npx playwright test --config=playwright.fullstack.config.ts
+      - name: Run real-job conversion load test (backpressure, memory, process/file cleanup)
+        env:
+          CLIPSAVE_UPLOAD_RATE_LIMIT_MAX_REQUESTS: "200"
+          CLIPSAVE_DOWNLOAD_RATE_LIMIT_MAX_REQUESTS: "200"
+          CLIPSAVE_MAX_QUEUED_JOBS: "8"
+        run: |
+          docker compose up -d --no-build api
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:8000/api/health; then
+              break
+            fi
+            sleep 1
+          done
+          python deploy/load/real_conversion_load.py
       - name: Dump compose logs on failure
         if: failure()
         run: docker compose logs
@@ -200,6 +214,8 @@ jobs:
           echo "CLIPSAVE_TURNSTILE_ENABLED=1" >> "$GITHUB_ENV"
           echo "CLIPSAVE_TURNSTILE_SECRET=1x0000000000000000000000000000000AA" >> "$GITHUB_ENV"
           echo "NEXT_PUBLIC_TURNSTILE_SITE_KEY=1x00000000000000000000AA" >> "$GITHUB_ENV"
+          echo "CLIPSAVE_UPLOAD_MAX_MB=1" >> "$GITHUB_ENV"
+          echo "CLIPSAVE_CADDY_MAX_BODY=2MB" >> "$GITHUB_ENV"
           mkdir -p "${{ runner.temp }}/staging-certs"
           openssl req -x509 -newkey rsa:2048 -nodes \
             -keyout "${{ runner.temp }}/staging-certs/key.pem" \
@@ -264,7 +280,23 @@ jobs:
               assert hdrs.get("x-content-type-options") == "nosniff"
               assert hdrs.get("x-frame-options") == "DENY"
               assert hdrs.get("referrer-policy") == "no-referrer"
+              assert hdrs.get("cross-origin-opener-policy") == "same-origin"
+              assert hdrs.get("cross-origin-resource-policy") == "same-origin"
               assert "default-src" in hdrs.get("content-security-policy", "")
+
+          # 3b. Caddy request_body max_size enforces 413 Payload Too Large matching upload cap
+          oversize_req = urllib.request.Request(
+              "https://127.0.0.1/api/uploads",
+              data=b"A" * (2_600_000),
+              headers={"Content-Type": "application/octet-stream"},
+              method="POST",
+          )
+          try:
+              urllib.request.urlopen(oversize_req, context=ctx, timeout=10)
+              raise AssertionError("Expected 413 from Caddy request_body max_size")
+          except urllib.error.HTTPError as e:
+              assert e.code == 413, f"Expected 413 from Caddy, got {e.code}"
+          print("CADDY_MAX_BODY_413_OK")
 
           # 4. /api/metrics must return 403 externally through Caddy
           try:
@@ -351,3 +383,42 @@ jobs:
       - name: Tear down deploy/ staging Compose stack
         if: always()
         run: docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml down -v
+
+  desktop-tauri-security-and-audit:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+          cache: "npm"
+          cache-dependency-path: desktop/package-lock.json
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: "3.12"
+      - name: Install Ubuntu WebKitGTK & Tauri system dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev
+      - name: Install, audit, typecheck, test, and build Desktop UI
+        run: |
+          npm ci
+          npm audit
+          npm run typecheck
+          npm test
+          npm run build
+      - name: Download & SHA-256 verify yt-dlp and ffmpeg Linux sidecars
+        run: python scripts/prepare_sidecars.py --target x86_64-unknown-linux-gnu
+      - name: Run Rust Tauri security, injection, privacy, and permission audit tests
+        working-directory: desktop/src-tauri
+        run: |
+          cargo test --locked
+          cargo clippy --all-targets -- -D warnings
+      - name: Run cargo-audit security scan on pinned Rust dependencies
+        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          working-directory: desktop/src-tauri

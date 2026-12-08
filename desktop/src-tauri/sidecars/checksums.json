@@ -1,0 +1,51 @@
+{
+  "yt-dlp": {
+    "version": "2026.12.06",
+    "source_repo": "https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.06",
+    "targets": {
+      "x86_64-pc-windows-msvc": {
+        "binary_name": "yt-dlp-x86_64-pc-windows-msvc.exe",
+        "download_url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp.exe",
+        "archive_type": "raw",
+        "archive_sha256": "ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5",
+        "binary_sha256": "ac8abef21e2c2a6a341cff7969b05497aad40390b22beb5ab1bd1cdcf8792df5"
+      },
+      "x86_64-unknown-linux-gnu": {
+        "binary_name": "yt-dlp-x86_64-unknown-linux-gnu",
+        "download_url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_linux",
+        "archive_type": "raw",
+        "archive_sha256": "babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046",
+        "binary_sha256": "babeaad74de6d6457ea026b3934fff8de57e0d65a353d93895957af07c427046"
+      },
+      "aarch64-apple-darwin": {
+        "binary_name": "yt-dlp-aarch64-apple-darwin",
+        "download_url": "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.06/yt-dlp_macos",
+        "archive_type": "raw",
+        "archive_sha256": "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417",
+        "binary_sha256": "4cc85940e10e5d7f8705d1461dba87fda6d9f703fc3ea3de978349c4492c1417"
+      }
+    }
+  },
+  "ffmpeg": {
+    "version": "7.1-static",
+    "source_repo": "https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest",
+    "targets": {
+      "x86_64-pc-windows-msvc": {
+        "binary_name": "ffmpeg-x86_64-pc-windows-msvc.exe",
+        "download_url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-9.1.zip",
+        "archive_type": "zip",
+        "archive_member_suffix": "/bin/ffmpeg.exe",
+        "archive_sha256": "370fec760efe0cad7569b21eec8de94a0cc50559ae65d5b208e1cfa8581aa6c5",
+        "binary_sha256": "9d96d4b5cf10a440cd59a5d6f26507514b0c6d643dde34521348c88f153a2939"
+      },
+      "x86_64-unknown-linux-gnu": {
+        "binary_name": "ffmpeg-x86_64-unknown-linux-gnu",
+        "download_url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+        "archive_type": "tar.xz",
+        "archive_member_suffix": "/bin/ffmpeg",
+        "archive_sha256": "ac9c580751a0a98503d89b34567ab278b3b6aff5fcac866b7b25e44328a64bc9",
+        "binary_sha256": "a8f9ff5701dc05c7f27d3b8d1d02cbc4e9e82644e9dcd09bbc7df78ee575d613"
+      }
+    }
+  }
+}

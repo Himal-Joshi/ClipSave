@@ -11,8 +11,10 @@
 {$CLIPSAVE_DOMAIN:clipsave.example.com} {
 	encode zstd gzip
 
-	@metrics path /api/metrics
-	respond @metrics 403
+	@metrics path /api/metrics*
+	handle @metrics {
+		respond "Forbidden" 403
+	}
 
 	header {
 		-Server
@@ -28,7 +30,6 @@
 			header_up Host {host}
 			header_up X-Real-IP {client_ip}
 			header_up X-Forwarded-For {client_ip}
-			header_up X-Forwarded-Proto {scheme}
 		}
 	}
 

@@ -12,8 +12,10 @@
 	tls /etc/caddy/certs/cert.pem /etc/caddy/certs/key.pem
 	encode zstd gzip
 
-	@metrics path /api/metrics
-	respond @metrics 403
+	@metrics path /api/metrics*
+	handle @metrics {
+		respond "Forbidden" 403
+	}
 
 	header {
 		-Server

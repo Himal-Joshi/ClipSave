@@ -285,17 +285,24 @@ jobs:
               assert "default-src" in hdrs.get("content-security-policy", "")
 
           # 3b. Caddy request_body max_size enforces 413 Payload Too Large matching upload cap
-          oversize_req = urllib.request.Request(
-              "https://127.0.0.1/api/uploads",
-              data=b"A" * (2_600_000),
-              headers={"Content-Type": "application/octet-stream"},
-              method="POST",
-          )
-          try:
-              urllib.request.urlopen(oversize_req, context=ctx, timeout=10)
-              raise AssertionError("Expected 413 from Caddy request_body max_size")
-          except urllib.error.HTTPError as e:
-              assert e.code == 413, f"Expected 413 from Caddy, got {e.code}"
+          import http.client
+          conn = http.client.HTTPSConnection("127.0.0.1", 443, context=ctx, timeout=10)
+          conn.putrequest("POST", "/api/uploads")
+          conn.putheader("Content-Type", "application/octet-stream")
+          conn.putheader("Content-Length", str(2_600_000))
+          conn.endheaders()
+          chunk = b"A" * 65536
+          sent = 0
+          while sent < 2_600_000:
+              to_send = min(len(chunk), 2_600_000 - sent)
+              try:
+                  conn.send(chunk[:to_send])
+              except (BrokenPipeError, ConnectionResetError, ssl.SSLError, OSError):
+                  break
+              sent += to_send
+          resp = conn.getresponse()
+          assert resp.status == 413, f"Expected 413 from Caddy request_body max_size, got {resp.status}"
+          conn.close()
           print("CADDY_MAX_BODY_413_OK")
 
           # 4. /api/metrics must return 403 externally through Caddy
@@ -417,8 +424,8 @@ jobs:
         run: |
           cargo test --locked
           cargo clippy --all-targets -- -D warnings
-      - name: Run cargo-audit security scan on pinned Rust dependencies
-        uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998 # v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          working-directory: desktop/src-tauri
+      - name: Install and run cargo-audit security scan on pinned Rust dependencies
+        working-directory: desktop/src-tauri
+        run: |
+          cargo install --locked cargo-audit --version 0.23.0
+          cargo audit

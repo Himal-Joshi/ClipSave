@@ -519,7 +519,8 @@ def build_safe_ffmpeg_command(
                 [
                     "-an",
                     "-vf",
-                    "fps=12,scale=min(480\\,iw):-2:flags=lanczos",
+                    "fps=12,scale=min(480\\,iw):-2:flags=lanczos,"
+                    "split[s0][s1];[s0]palettegen[p];[s1][p]paletteuse",
                     "-f",
                     "gif",
                 ]

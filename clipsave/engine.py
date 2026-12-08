@@ -731,6 +731,15 @@ class MediaEngine:
                 ) from exc
 
             if proc.returncode != 0 or not tmp_out.exists():
+                tail = ""
+                if _stderr_data:
+                    tail = _stderr_data.strip().splitlines()[-1][:160]
+                self._logger.warning(
+                    "ffmpeg conversion failed (rc=%s, exists=%s): %s",
+                    proc.returncode,
+                    tmp_out.exists(),
+                    tail,
+                )
                 raise ExtractionError("Media conversion failed during ffmpeg processing.")
 
             verify_output_file(

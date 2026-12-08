@@ -688,7 +688,10 @@ for forbidden_env in (
     "HTTPS_PROXY",
 ):
     assert forbidden_env not in os.environ, f"Forbidden env in worker-offline: {forbidden_env}"
-assert not Path("/app/downloads").exists(), "Unexpected /app/downloads mount on worker-offline"
+assert "/app/downloads" not in Path("/proc/mounts").read_text(), (
+    "Unexpected /app/downloads mount on worker-offline"
+)
+assert not os.access("/app/downloads", os.W_OK), "/app/downloads unexpectedly writable!"
 
 # Root filesystem is read-only
 try:

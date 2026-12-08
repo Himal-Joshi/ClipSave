@@ -200,6 +200,14 @@ jobs:
           echo "CLIPSAVE_TURNSTILE_ENABLED=1" >> "$GITHUB_ENV"
           echo "CLIPSAVE_TURNSTILE_SECRET=1x0000000000000000000000000000000AA" >> "$GITHUB_ENV"
           echo "NEXT_PUBLIC_TURNSTILE_SITE_KEY=1x00000000000000000000AA" >> "$GITHUB_ENV"
+          mkdir -p "${{ runner.temp }}/staging-certs"
+          openssl req -x509 -newkey rsa:2048 -nodes \
+            -keyout "${{ runner.temp }}/staging-certs/key.pem" \
+            -out "${{ runner.temp }}/staging-certs/cert.pem" \
+            -days 2 -subj "/CN=localhost" \
+            -addext "subjectAltName=DNS:localhost,IP:127.0.0.1"
+          chmod 644 "${{ runner.temp }}/staging-certs/key.pem" "${{ runner.temp }}/staging-certs/cert.pem"
+          echo "CLIPSAVE_STAGING_CERTS_DIR=${{ runner.temp }}/staging-certs" >> "$GITHUB_ENV"
       - name: Start deploy/ staging Compose overlay
         run: docker compose -f docker-compose.yml -f deploy/docker-compose.prod.yml up --build -d
       - name: Wait for Caddy HTTPS health endpoint

@@ -51,6 +51,7 @@ services:
       XDG_CONFIG_HOME: /tmp/caddy-config
     volumes:
       - ${CLIPSAVE_CADDYFILE:-./deploy/caddy/Caddyfile}:/etc/caddy/Caddyfile:ro
+      - ${CLIPSAVE_STAGING_CERTS_DIR:-/dev/null}:/etc/caddy/certs:ro
     tmpfs:
       - /tmp:uid=10004,gid=10004,mode=0700
     mem_limit: 256m

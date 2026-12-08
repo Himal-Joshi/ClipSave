@@ -378,9 +378,11 @@ try:
 finally:
     auth.delete(
         store._job_key(dl_job_id),
+        store._job_key("{job_id}"),
         f"clipsave:thumb:{{thumb_id}}",
         "clipsave:dlq:ci-dlq-{job_id[:8]}",
     )
+    store.finalize_download_cleanup("{job_id}", "unused", str(store._job_dir("{job_id}")))
     for k in auth.scan_iter("clipsave:dl:*"):
         if dl_job_id.encode() in (auth.get(k) or b""):
             auth.delete(k)

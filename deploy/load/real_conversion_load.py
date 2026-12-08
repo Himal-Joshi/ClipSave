@@ -187,29 +187,33 @@ def main() -> int:
             assert pct < 90.0, f"Container {parts[0]} exceeded safe memory bound: {line}"
 
     # Verify zero leftover child processes and zero leftover temp/job files in both workers
-    time.sleep(0.5)
-    cleanup_check = """
-import pathlib
+    # Allow brief grace window for FastAPI StreamingResponse finally cleanup to unlink the final job
+    leftover_script = """
+import time
 from pathlib import Path
 
-leftover_procs = []
-for entry in Path("/proc").iterdir():
-    if entry.name.isdigit():
-        try:
-            comm = (entry / "comm").read_text().strip()
-            if comm in ("ffmpeg", "ffprobe", "_job_runner", "yt-dlp"):
-                leftover_procs.append((entry.name, comm))
-        except OSError:
-            pass
+for _ in range(10):
+    leftover_procs = []
+    for entry in Path("/proc").iterdir():
+        if entry.name.isdigit():
+            try:
+                comm = (entry / "comm").read_text().strip()
+                if comm in ("ffmpeg", "ffprobe", "_job_runner", "yt-dlp"):
+                    leftover_procs.append((entry.name, comm))
+            except OSError:
+                pass
+    job_root = Path("/var/lib/clipsave/jobs")
+    leftover_files = [str(p) for p in job_root.iterdir()] if job_root.exists() else []
+    if not leftover_procs and not leftover_files:
+        break
+    time.sleep(0.5)
 
-job_root = Path("/var/lib/clipsave/jobs")
-leftover_files = [str(p) for p in job_root.iterdir()] if job_root.exists() else []
 print("PROCS=" + repr(leftover_procs) + " FILES=" + repr(leftover_files))
 assert not leftover_procs, f"Leftover child processes found: {leftover_procs}"
 assert not leftover_files, f"Leftover temp job files found: {leftover_files}"
 """
-    _compose_exec("worker-offline", ["python", "-c", cleanup_check], check=True)
-    _compose_exec("worker", ["python", "-c", cleanup_check], check=True)
+    _compose_exec("worker-offline", ["python", "-c", leftover_script], check=True)
+    _compose_exec("worker", ["python", "-c", leftover_script], check=True)
 
     print(
         json.dumps(

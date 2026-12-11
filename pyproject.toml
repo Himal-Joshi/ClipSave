@@ -25,6 +25,9 @@ dependencies = [
 [project.scripts]
 clipsave = "clipsave.cli:main"
 
+[tool.setuptools.packages.find]
+include = ["clipsave*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-q -m 'not live and not integration'"

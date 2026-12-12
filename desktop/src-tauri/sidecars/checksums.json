@@ -27,24 +27,24 @@
     }
   },
   "ffmpeg": {
-    "version": "7.1-static",
-    "source_repo": "https://github.com/BtbN/FFmpeg-Builds/releases/tag/latest",
+    "version": "N-129410-g7deb6639f9",
+    "source_repo": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/tag/autobuild-2026-11-30-12-45",
     "targets": {
       "x86_64-pc-windows-msvc": {
         "binary_name": "ffmpeg-x86_64-pc-windows-msvc.exe",
-        "download_url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-n9.1-latest-win64-gpl-9.1.zip",
+        "download_url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-N-129410-g7deb6639f9-win64-gpl.zip",
         "archive_type": "zip",
         "archive_member_suffix": "/bin/ffmpeg.exe",
-        "archive_sha256": "370fec760efe0cad7569b21eec8de94a0cc50559ae65d5b208e1cfa8581aa6c5",
-        "binary_sha256": "9d96d4b5cf10a440cd59a5d6f26507514b0c6d643dde34521348c88f153a2939"
+        "archive_sha256": "18fbb8bf7aea6afd9defd850778e71f5944131b7cab49f5e32931fe8826a3822",
+        "binary_sha256": "2e15e00fc48f58ecf6951fb5f0353b5b11d9db3debfbdf8033d4f54a4e9d9dee"
       },
       "x86_64-unknown-linux-gnu": {
         "binary_name": "ffmpeg-x86_64-unknown-linux-gnu",
-        "download_url": "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz",
+        "download_url": "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-11-30-12-45/ffmpeg-N-129410-g7deb6639f9-linux64-gpl.tar.xz",
         "archive_type": "tar.xz",
         "archive_member_suffix": "/bin/ffmpeg",
-        "archive_sha256": "ac9c580751a0a98503d89b34567ab278b3b6aff5fcac866b7b25e44328a64bc9",
-        "binary_sha256": "a8f9ff5701dc05c7f27d3b8d1d02cbc4e9e82644e9dcd09bbc7df78ee575d613"
+        "archive_sha256": "d6f0959892078e58b7e1c7f90c00a8385c69bbcbfbce7a26f53892523ab972d7",
+        "binary_sha256": "d656e9cbb07d06355d695894d0827aa210d2f175c6469c1403ac5b80890e8c9e"
       }
     }
   }

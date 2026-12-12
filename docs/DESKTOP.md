@@ -30,7 +30,7 @@ flowchart LR
 - Enum parameters (`MediaMode`, `VideoQuality`, `AudioFormat`, `AudioBitrate`, `BrowserCookieSource`) deserialize strictly via Serde enums.
 
 ### Sidecar Checksum Verification (`desktop/src-tauri/src/sidecars.rs`)
-- `desktop/src-tauri/sidecars/checksums.json` pins exact `yt-dlp` (`2026.12.06`) and `ffmpeg` (`7.1-static`) release URLs, archive SHA-256 digests, and extracted binary SHA-256 digests per target triple (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`).
+- `desktop/src-tauri/sidecars/checksums.json` pins exact `yt-dlp` (`2026.12.06`) and `ffmpeg` (`N-129410-g7deb6639f9`) release URLs, archive SHA-256 digests, and extracted binary SHA-256 digests per target triple (`x86_64-pc-windows-msvc`, `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`).
 - `desktop/scripts/prepare_sidecars.py` verifies archive and binary SHA-256 hashes when downloading sidecars.
 - At runtime, `resolve_verified_sidecar` rejects symlinks and re-computes `SHA-256` (`verify_binary_sha256`) on every invocation before launching `yt-dlp` or `ffmpeg`.
 

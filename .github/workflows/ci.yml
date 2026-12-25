@@ -200,6 +200,9 @@ jobs:
   deploy-staging-zap-and-load:
     runs-on: ubuntu-latest
     needs: [secret-scan, backend-unit-and-security, frontend-unit-and-bundle-check]
+    env:
+      CLIPSAVE_HTTP_PORT: "18080"
+      CLIPSAVE_HTTPS_PORT: "18443"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Configure staging overlay environment
@@ -209,7 +212,7 @@ jobs:
           echo "CLIPSAVE_ENV=staging" >> "$GITHUB_ENV"
           echo "CLIPSAVE_DOMAIN=localhost" >> "$GITHUB_ENV"
           echo "CLIPSAVE_CADDYFILE=./deploy/caddy/Caddyfile.staging" >> "$GITHUB_ENV"
-          echo "CLIPSAVE_FRONTEND_ORIGIN=https://127.0.0.1" >> "$GITHUB_ENV"
+          echo "CLIPSAVE_FRONTEND_ORIGIN=https://127.0.0.1:${CLIPSAVE_HTTPS_PORT}" >> "$GITHUB_ENV"
           echo "CLIPSAVE_FORWARDED_ALLOW_IPS=172.28.0.10" >> "$GITHUB_ENV"
           echo "CLIPSAVE_TURNSTILE_ENABLED=1" >> "$GITHUB_ENV"
           echo "CLIPSAVE_TURNSTILE_SECRET=1x0000000000000000000000000000000AA" >> "$GITHUB_ENV"
@@ -229,7 +232,7 @@ jobs:
       - name: Wait for Caddy HTTPS health endpoint
         run: |
           for i in $(seq 1 45); do
-            if curl -kfsS https://127.0.0.1/api/health; then
+            if curl -kfsS "https://127.0.0.1:${CLIPSAVE_HTTPS_PORT}/api/health"; then
               exit 0
             fi
             sleep 2
@@ -239,7 +242,7 @@ jobs:
       - name: Verify HTTPS, HTTP redirect, /api/metrics 403, security headers, non-root, limits, and port 8000 hidden
         run: |
           python3 - <<'PY'
-          import json, ssl, subprocess, urllib.error, urllib.request
+          import json, os, ssl, subprocess, urllib.error, urllib.request
 
           # 1. Port 8000 must NOT be published on host (check Docker NetworkSettings + direct TCP connect refused)
           import socket
@@ -259,21 +262,24 @@ jobs:
           finally:
               sock.close()
 
-          # 2. HTTP port 80 must redirect to HTTPS
+          # 2. HTTP must redirect to HTTPS
+          http_port = os.environ["CLIPSAVE_HTTP_PORT"]
+          https_port = int(os.environ["CLIPSAVE_HTTPS_PORT"])
+
           class NoRedirect(urllib.request.HTTPRedirectHandler):
               def redirect_request(self, req, fp, code, msg, headers, newurl):
                   return None
 
           opener = urllib.request.build_opener(NoRedirect)
           try:
-              opener.open("http://127.0.0.1/api/health", timeout=5)
+              opener.open(f"http://127.0.0.1:{http_port}/api/health", timeout=5)
               raise AssertionError("Expected HTTP -> HTTPS redirect")
           except urllib.error.HTTPError as e:
               assert e.code in (301, 308), f"Expected 301/308 redirect, got {e.code}"
 
           # 3. HTTPS health & security headers via Caddy
           ctx = ssl._create_unverified_context()
-          with urllib.request.urlopen("https://127.0.0.1/api/health", context=ctx, timeout=5) as r:
+          with urllib.request.urlopen(f"https://127.0.0.1:{https_port}/api/health", context=ctx, timeout=5) as r:
               assert r.status == 200
               hdrs = {k.lower(): v for k, v in r.headers.items()}
               assert "max-age=" in hdrs.get("strict-transport-security", "")
@@ -286,7 +292,7 @@ jobs:
 
           # 3b. Caddy request_body max_size enforces 413 Payload Too Large matching upload cap
           import http.client
-          conn = http.client.HTTPSConnection("127.0.0.1", 443, context=ctx, timeout=10)
+          conn = http.client.HTTPSConnection("127.0.0.1", https_port, context=ctx, timeout=10)
           conn.putrequest("POST", "/api/uploads")
           conn.putheader("Content-Type", "application/octet-stream")
           conn.putheader("Content-Length", str(2_600_000))
@@ -307,7 +313,7 @@ jobs:
 
           # 4. /api/metrics must return 403 externally through Caddy
           try:
-              urllib.request.urlopen("https://127.0.0.1/api/metrics", context=ctx, timeout=5)
+              urllib.request.urlopen(f"https://127.0.0.1:{https_port}/api/metrics", context=ctx, timeout=5)
               raise AssertionError("/api/metrics should be blocked externally")
           except urllib.error.HTTPError as e:
               assert e.code == 403, f"Expected 403 on /api/metrics, got {e.code}"
@@ -318,7 +324,7 @@ jobs:
               {"CF-Connecting-Ip": "203.0.113.20", "X-Forwarded-For": "203.0.113.21"},
           ]:
               req = urllib.request.Request(
-                  "https://127.0.0.1/api/info",
+                  f"https://127.0.0.1:{https_port}/api/info",
                   data=b'{"url":"file:///etc/passwd"}',
                   headers={"Content-Type": "application/json", **hdr_args},
                   method="POST",
@@ -361,7 +367,7 @@ jobs:
         run: |
           docker run --rm --network host \
             -v "${{ github.workspace }}/deploy/load/k6_burst.js:/k6_burst.js:ro" \
-            -e TARGET_URL=https://127.0.0.1 \
+            -e TARGET_URL=https://127.0.0.1:${CLIPSAVE_HTTPS_PORT} \
             grafana/k6:0.57.0@sha256:70af91f86cd8e142e0544a4edaf79835a80033f71974b92edd5ac36fd4442a7b \
             run /k6_burst.js
       - name: Clear rate-limit counters before OWASP ZAP baseline scan
@@ -371,7 +377,7 @@ jobs:
       - name: Run OWASP ZAP Baseline scan against HTTPS staging stack
         uses: zaproxy/action-baseline@de8ad967d3548d44ef623df22cf95c3b0baf8b25 # v0.15.0
         with:
-          target: "https://127.0.0.1/"
+          target: "https://127.0.0.1:${{ env.CLIPSAVE_HTTPS_PORT }}/"
           cmd_options: "-I -J report_json.json"
           allow_issue_writing: false
           fail_action: true

@@ -17,7 +17,8 @@ Usage: clipsave [OPTIONS] COMMAND [ARGS]...
   ClipSave: open-source media downloader and converter (CLI).
 
 Options:
-  --help  Show this message and exit.
+  --version  Show the version and exit.
+  --help     Show this message and exit.
 
 Commands:
   audio  Download and extract audio.

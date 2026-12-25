@@ -1,0 +1,14 @@
+include LICENSE
+include README.md
+include DISCLAIMER.md
+include pyproject.toml
+recursive-include clipsave *.py py.typed
+prune deploy
+prune desktop
+prune docker
+prune docs
+prune downloads
+prune frontend
+prune tests
+prune .github
+global-exclude __pycache__ *.py[cod] .env .env.*

@@ -134,3 +134,13 @@ def test_cli_surfaces_clipsave_errors_cleanly(tmp_path: Path) -> None:
     assert res.exit_code != 0
     assert "only http and https" in res.output.lower()
     assert "traceback" not in res.output.lower()
+
+
+def test_cli_version_flag(tmp_path: Path) -> None:
+    from clipsave import __version__
+
+    cli = create_cli(engine_factory=lambda s: StubEngine(tmp_path), startup_checker=_ok_startup)
+    runner = CliRunner()
+    res = runner.invoke(cli, ["--version"])
+    assert res.exit_code == 0
+    assert __version__ in res.output

@@ -28,11 +28,29 @@ The project is **not** deployed publicly. The Docker/Smokescreen/Caddy stack has
 | Local File Uploads | `POST /api/uploads` validated with magic bytes, polyglot scan, `ffprobe`, converted on offline worker | Verified locally (unit tests) & in CI (Linux Docker) |
 | Grey-Cloud Download Subdomain ("Option A") | Separate unproxied download origin to satisfy Cloudflare CDN terms for large files | Planned (not implemented) |
 
-## Quickstart (CLI)
+## Quickstart (CLI & Library)
 
-Prerequisites: **Python 3.11+** and **`ffmpeg`** (on `PATH`, or pointed to by `CLIPSAVE_FFMPEG_PATH` for `video` and `audio`). `python -m clipsave` works everywhere without installation; `clipsave` works after `pip install -e .`.
+Prerequisites: **Python 3.11+** and **`ffmpeg`** (on `PATH`, or pointed to by `CLIPSAVE_FFMPEG_PATH` for `video` and `audio`). `python -m clipsave` works everywhere; `clipsave` works after install.
 
-### Windows PowerShell
+### Install Without Cloning (CLI / Library)
+
+```bash
+# Global CLI via pipx (from GitHub; PyPI release workflow is in .github/workflows/release.yml)
+pipx install git+https://github.com/Himal-Joshi/ClipSave.git
+
+# Or as a Python library in your own environment (core CLI/engine only; add [server] for FastAPI/RQ)
+pip install "git+https://github.com/Himal-Joshi/ClipSave.git"
+```
+
+```python
+from clipsave import MediaEngine, Settings
+
+engine = MediaEngine(Settings.from_env())
+info = engine.fetch_info("https://www.youtube.com/watch?v=jNQXAC9IVRw")
+print(info.platform, info.title)
+```
+
+### Local Development Install (Windows PowerShell)
 
 ```powershell
 python -m venv .venv
@@ -41,7 +59,7 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-### Linux / macOS
+### Local Development Install (Linux / macOS)
 
 ```bash
 python3 -m venv .venv

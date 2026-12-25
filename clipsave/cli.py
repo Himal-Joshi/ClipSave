@@ -16,6 +16,7 @@ from rich.progress import (
 )
 from rich.table import Table
 
+from clipsave import __version__
 from clipsave.cli_cookies import ALLOWED_BROWSERS, COOKIES_WARNING, build_cli_ydl_factory
 from clipsave.config import Settings
 from clipsave.engine import MediaEngine
@@ -98,6 +99,7 @@ def create_cli(
             console.print(f"[yellow]{COOKIES_WARNING}[/yellow]", soft_wrap=True)
 
     @click.group(help="ClipSave: open-source media downloader and converter (CLI).")
+    @click.version_option(version=__version__, prog_name="clipsave")
     def cli() -> None:
         pass
 

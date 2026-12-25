@@ -1,6 +1,7 @@
 # ClipSave
 
 [![CI](https://github.com/Himal-Joshi/ClipSave/actions/workflows/ci.yml/badge.svg)](https://github.com/Himal-Joshi/ClipSave/actions/workflows/ci.yml)
+[![PyPI version](https://img.shields.io/pypi/v/clipsave.svg)](https://pypi.org/project/clipsave/)
 ![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-blue.svg)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
 
@@ -32,14 +33,18 @@ The project is **not** deployed publicly. The Docker/Smokescreen/Caddy stack has
 
 Prerequisites: **Python 3.11+** and **`ffmpeg`** (on `PATH`, or pointed to by `CLIPSAVE_FFMPEG_PATH` for `video` and `audio`). `python -m clipsave` works everywhere; `clipsave` works after install.
 
-### Install Without Cloning (CLI / Library)
+### Install From PyPI (No Repo Clone)
 
 ```bash
-# Global CLI via pipx (from GitHub; PyPI release workflow is in .github/workflows/release.yml)
-pipx install git+https://github.com/Himal-Joshi/ClipSave.git
+# Recommended: isolated global CLI
+pipx install clipsave
 
-# Or as a Python library in your own environment (core CLI/engine only; add [server] for FastAPI/RQ)
-pip install "git+https://github.com/Himal-Joshi/ClipSave.git"
+# Run once without installing permanently
+uvx clipsave info "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+# Or install as a Python library (add [server] for FastAPI/Redis/RQ extras)
+pip install clipsave
+pip install "clipsave[server]"
 ```
 
 ```python

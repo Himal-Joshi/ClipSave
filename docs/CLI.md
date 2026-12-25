@@ -2,8 +2,9 @@
 
 The ClipSave CLI wraps the shared `clipsave` core engine (`clipsave/cli.py`, `clipsave/engine.py`) with Click and Rich.
 
+- `clipsave ...` works after installing from PyPI (`pipx install clipsave` or `pip install clipsave`), or editable local install (`pip install -e .`).
+- `uvx clipsave ...` runs the CLI without a permanent install.
 - `python -m clipsave ...` works in any environment where dependencies are installed.
-- `clipsave ...` works after installing the package (`pip install -e .`).
 
 > **Legal Notice:** Every CLI command prints `Only download content you own or have permission to save.` ClipSave does not bypass private, login-gated, DRM-protected, or paywalled content.
 

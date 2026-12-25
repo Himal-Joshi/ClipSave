@@ -29,23 +29,63 @@ The project is **not** deployed publicly. The Docker/Smokescreen/Caddy stack has
 | Local File Uploads | `POST /api/uploads` validated with magic bytes, polyglot scan, `ffprobe`, converted on offline worker | Verified locally (unit tests) & in CI (Linux Docker) |
 | Grey-Cloud Download Subdomain ("Option A") | Separate unproxied download origin to satisfy Cloudflare CDN terms for large files | Planned (not implemented) |
 
-## Quickstart (CLI & Library)
+## Quickstart (Install & Use Without Cloning)
 
-Prerequisites: **Python 3.11+** and **`ffmpeg`** (on `PATH`, or pointed to by `CLIPSAVE_FFMPEG_PATH` for `video` and `audio`). `python -m clipsave` works everywhere; `clipsave` works after install.
-
-### Install From PyPI (No Repo Clone)
+Prerequisites: **Python 3.11+** and **`ffmpeg`** (required for `video` and `audio`; `info` works without `ffmpeg`).
 
 ```bash
-# Recommended: isolated global CLI
-pipx install clipsave
-
-# Run once without installing permanently
-uvx clipsave info "https://www.youtube.com/watch?v=jNQXAC9IVRw"
-
-# Or install as a Python library (add [server] for FastAPI/Redis/RQ extras)
-pip install clipsave
-pip install "clipsave[server]"
+# Install ffmpeg (pick your OS)
+winget install Gyan.FFmpeg       # Windows
+brew install ffmpeg              # macOS
+sudo apt install ffmpeg          # Debian / Ubuntu
 ```
+
+### 1. Install From PyPI
+
+Pick whichever tool you prefer:
+
+```bash
+# pip (CLI + Python library)
+pip install clipsave
+pip install -U clipsave          # upgrade later (and pull newer yt-dlp)
+pip install "clipsave[server]"   # optional: add FastAPI/Redis/RQ server extras
+
+# pipx (recommended isolated global CLI)
+pipx install clipsave
+pipx upgrade clipsave
+
+# uv (isolated global CLI, or one-off run with uvx)
+uv tool install clipsave
+uvx clipsave info "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+```
+
+### 2. Use From the Terminal
+
+Files are saved to `./downloads` by default (override with `CLIPSAVE_DOWNLOAD_DIR`; set `CLIPSAVE_FFMPEG_PATH` if `ffmpeg` is not on `PATH`).
+
+```bash
+# Version and help
+clipsave --version
+clipsave --help
+
+# Inspect title, duration, and available formats
+clipsave info "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+# Download video as MP4 (--quality: best, 1080, 720, 480)
+clipsave video "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+clipsave video --quality 720 "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+# Extract audio (--format: mp3, m4a, wav, ogg; --bitrate: 128, 192, 320)
+clipsave audio --format mp3 --bitrate 192 "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+clipsave audio --format m4a --bitrate 128 "https://www.youtube.com/watch?v=jNQXAC9IVRw"
+
+# Optional: use your own logged-in local browser session (local use only)
+clipsave video --cookies-from-browser chrome "https://example.com/your-accessible-video"
+```
+
+*(If `clipsave` is not on `PATH`, run `python -m clipsave ...` instead.)*
+
+### 3. Use as a Python Library
 
 ```python
 from clipsave import MediaEngine, Settings
@@ -53,27 +93,12 @@ from clipsave import MediaEngine, Settings
 engine = MediaEngine(Settings.from_env())
 info = engine.fetch_info("https://www.youtube.com/watch?v=jNQXAC9IVRw")
 print(info.platform, info.title)
+
+result = engine.download_video("https://www.youtube.com/watch?v=jNQXAC9IVRw", quality="480")
+print(result.output_path, result.size_bytes)
 ```
 
-### Local Development Install (Windows PowerShell)
-
-```powershell
-python -m venv .venv
-.venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-pip install -e .
-```
-
-### Local Development Install (Linux / macOS)
-
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-pip install -e .
-```
-
-### Example Commands (Verified Output)
+### Example Output (Verified)
 
 ```text
 $ clipsave info https://www.youtube.com/watch?v=jNQXAC9IVRw
@@ -94,6 +119,24 @@ $ clipsave audio --format mp3 --bitrate 192 https://www.youtube.com/watch?v=jNQX
 Only download content you own or have permission to save.
 2026-12-11 20:11:19,327 INFO clipsave.engine: Starting mp3 download for https://www.youtube.com/watch?[redacted]
 Saved (YouTube): ./downloads/Me at the zoo.mp3 (446.7 KB)
+```
+
+### Local Development (Cloning the Repo)
+
+```powershell
+# Windows PowerShell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements-dev.txt
+pip install -e .
+```
+
+```bash
+# Linux / macOS
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+pip install -e .
 ```
 
 See [docs/CLI.md](docs/CLI.md) for all flags, environment variables, exit codes, and troubleshooting.
